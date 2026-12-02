@@ -2494,7 +2494,7 @@ ${ flowData.code }
 	 * Returns the WGSL types of the binding of a buffer node.
 	 *
 	 * @private
-	 * @param {BufferNode} bufferNode - The buffer node.
+	 * @param {UniformNode} bufferNode - The buffer node.
 	 * @param {string} type - The input type of the buffer node.
 	 * @param {string} shaderStage - The shader stage.
 	 * @return {{valueType: string, access: ?string}} The type of the data, and the access if it is a storage buffer.
@@ -2510,7 +2510,7 @@ ${ flowData.code }
 
 		}
 
-		const bufferCount = bufferNode.bufferCount;
+		const bufferCount = type === 'buffer' ? bufferNode.getArrayLength( this ) : 0;
 		const bufferCountSnippet = bufferCount > 0 && type === 'buffer' ? ', ' + bufferCount : '';
 		const bufferTypeSnippet = bufferNode.isAtomic ? `atomic<${ bufferType }>` : `${ bufferType }`;
 

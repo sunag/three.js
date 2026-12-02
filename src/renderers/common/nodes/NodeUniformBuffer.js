@@ -14,7 +14,7 @@ class NodeUniformBuffer extends UniformBuffer {
 	/**
 	 * Constructs a new node-based uniform buffer.
 	 *
-	 * @param {BufferNode} nodeUniform - The uniform buffer node.
+	 * @param {UniformNode} nodeUniform - The uniform buffer node.
 	 * @param {UniformGroupNode} groupNode - The uniform group node.
 	 */
 	constructor( nodeUniform, groupNode ) {
@@ -26,7 +26,7 @@ class NodeUniformBuffer extends UniformBuffer {
 		/**
 		 * The uniform buffer node.
 		 *
-		 * @type {BufferNode}
+		 * @type {UniformNode}
 		 */
 		this.nodeUniform = nodeUniform;
 

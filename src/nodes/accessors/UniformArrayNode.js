@@ -1,10 +1,10 @@
 import { NodeUpdateType } from '../core/constants.js';
 import { getValueFromParameter, getValueType } from '../core/NodeUtils.js';
-import BufferNode from './BufferNode.js';
+import UniformNode from '../core/UniformNode.js';
 
 /**
- * Similar to {@link BufferNode} this module represents array-like data as
- * uniform buffers. Unlike {@link BufferNode}, it can handle more common
+ * Similar to `uniform()` with a typed array, this module represents array-like data as
+ * uniform buffers. Unlike typed arrays, it can handle more common
  * data types in the array (e.g `three.js` primitives) and automatically
  * manage buffer padding. It should be the first choice when working with
  * uniforms buffers.
@@ -17,9 +17,9 @@ import BufferNode from './BufferNode.js';
  *
  * const redColor = tintColors.element( 0 );
  *
- * @augments BufferNode
+ * @augments UniformNode
  */
-class UniformArrayNode extends BufferNode {
+class UniformArrayNode extends UniformNode {
 
 	static get type() {
 
@@ -38,7 +38,7 @@ class UniformArrayNode extends BufferNode {
 		super( null );
 
 		/**
-		 * Array holding the buffer data. Unlike {@link BufferNode}, the array can
+		 * Array holding the buffer data. Unlike typed arrays, the array can
 		 * hold number primitives as well as three.js objects like vectors, matrices
 		 * or colors.
 		 *
@@ -282,8 +282,6 @@ class UniformArrayNode extends BufferNode {
 		if ( elementType.charAt( 0 ) === 'u' ) arrayType = Uint32Array;
 
 		this.value = new arrayType( length * paddedElementLength );
-		this.bufferCount = length;
-		this.bufferType = paddedType;
 
 		this.updateBuffer(); // initialize the buffer values
 

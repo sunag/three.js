@@ -1,4 +1,4 @@
-import BufferNode from './BufferNode.js';
+import UniformNode from '../core/UniformNode.js';
 import { bufferAttribute } from './BufferAttributeNode.js';
 import { varying } from '../tsl/TSLBase.js';
 import { NodeAccess } from '../core/constants.js';
@@ -33,9 +33,9 @@ import { getTypeFromLength } from '../core/NodeUtils.js';
  *
  * ```
  *
- * @augments BufferNode
+ * @augments UniformNode
  */
-class StorageBufferNode extends BufferNode {
+class StorageBufferNode extends UniformNode {
 
 	static get type() {
 
@@ -147,6 +147,18 @@ class StorageBufferNode extends BufferNode {
 			else value.isStorageBufferAttribute = true;
 
 		}
+
+	}
+
+	/**
+	 * The data type of the buffer elements.
+	 *
+	 * @param {NodeBuilder} builder - The current node builder.
+	 * @return {string} The element type.
+	 */
+	getElementType( builder ) {
+
+		return this.getNodeType( builder );
 
 	}
 

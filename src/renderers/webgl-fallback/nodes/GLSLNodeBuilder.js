@@ -489,7 +489,7 @@ ${ flowData.code }
 	 */
 	getPropertyName( node, shaderStage = this.shaderStage ) {
 
-		if ( node.isNodeUniform && node.node.isTextureNode !== true && node.node.isBufferNode !== true ) {
+		if ( node.isNodeUniform && node.node.isTextureNode !== true && node.type !== 'buffer' ) {
 
 			return node.name;
 
@@ -957,8 +957,8 @@ ${ flowData.code }
 			} else if ( uniform.type === 'buffer' ) {
 
 				const bufferNode = uniform.node;
-				const bufferType = this.getType( bufferNode.bufferType );
-				const bufferCount = bufferNode.bufferCount;
+				const bufferType = this.getType( bufferNode.getNodeType( this ) );
+				const bufferCount = bufferNode.getArrayLength( this );
 
 				const bufferCountSnippet = bufferCount > 0 ? bufferCount : '';
 				snippet = `${ this.getUniformBufferName( uniform, shaderStage ) } {\n\t${ bufferType } ${ uniform.name }[${ bufferCountSnippet }];\n};\n`;

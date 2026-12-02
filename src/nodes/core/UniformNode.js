@@ -2,11 +2,12 @@ import InputNode from './InputNode.js';
 import StackTrace from '../core/StackTrace.js';
 import { objectGroup } from './UniformGroupNode.js';
 import { getConstNodeType } from '../tsl/TSLCore.js';
-import { getValueFromParameter, getValueFromType } from './NodeUtils.js';
+import { getValueFromParameter, getValueFromType, getMemoryLengthFromType } from './NodeUtils.js';
 import { warn } from '../../utils.js';
 
 /**
- * Class for representing a uniform.
+ * Class for representing a uniform. If the value is a typed array, the uniform is an array
+ * stored in its own uniform buffer and its elements are accessed via `element()`.
  *
  * @augments InputNode
  */
@@ -53,6 +54,34 @@ class UniformNode extends InputNode {
 		 * @type {UniformGroupNode}
 		 */
 		this.groupNode = objectGroup;
+
+		/**
+		 * An array of update ranges, used if the uniform is an array.
+		 *
+		 * @type {Array<{start: number, count: number}>}
+		 */
+		this.updateRanges = [];
+
+	}
+
+	/**
+	 * Adds a range of data in the array to be updated on the GPU.
+	 *
+	 * @param {number} start - Position at which to start update.
+	 * @param {number} count - The number of components to update.
+	 */
+	addUpdateRange( start, count ) {
+
+		this.updateRanges.push( { start, count } );
+
+	}
+
+	/**
+	 * Clears the update ranges.
+	 */
+	clearUpdateRanges() {
+
+		this.updateRanges.length = 0;
 
 	}
 
@@ -166,7 +195,33 @@ class UniformNode extends InputNode {
 
 	}
 
+	/**
+	 * Returns the element count if the uniform is an array, `0` otherwise.
+	 *
+	 * @param {NodeBuilder} builder - The current node builder.
+	 * @return {number} The element count.
+	 */
+	getArrayLength( builder ) {
+
+		if ( ArrayBuffer.isView( this.value ) === false ) return 0;
+
+		const stride = Math.ceil( getMemoryLengthFromType( this.getNodeType( builder ) ) / 4 ) * 4;
+
+		return this.value.length / stride;
+
+	}
+
+	getElementType( builder ) {
+
+		if ( ArrayBuffer.isView( this.value ) ) return this.getNodeType( builder );
+
+		return super.getElementType( builder );
+
+	}
+
 	getInputType( builder ) {
+
+		if ( ArrayBuffer.isView( this.value ) ) return 'buffer';
 
 		let type = super.getInputType( builder );
 
@@ -232,13 +287,26 @@ export default UniformNode;
 /**
  * TSL function for creating a uniform node.
  *
+ * Typed arrays create a uniform array which is accessed via `element()`. The data is used
+ * as is, so it must follow the uniform buffer layout (16-byte stride per element).
+ * ```js
+ * const matrices = uniform( new Float32Array( 16 * count ), 'mat4' );
+ * const matrix = matrices.element( index );
+ * ```
+ *
  * @tsl
  * @function
- * @param {any|string} value - The value of this uniform or your type. Usually a JS primitive or three.js object (vector, matrix, color, texture).
+ * @param {any|string|TypedArray} value - The value of this uniform or your type. Usually a JS primitive, three.js object (vector, matrix, color, texture) or a typed array.
  * @param {string} [type] - The node type. If no explicit type is defined, the node tries to derive the type from its value.
- * @returns {UniformNode}
+ * @return {UniformNode}
  */
 export const uniform = ( value, type ) => {
+
+	if ( ArrayBuffer.isView( value ) ) {
+
+		return new UniformNode( value, type || ( value instanceof Int32Array ? 'ivec4' : ( value instanceof Uint32Array ? 'uvec4' : 'vec4' ) ) );
+
+	}
 
 	const nodeType = getConstNodeType( type || value );
 
@@ -255,3 +323,21 @@ export const uniform = ( value, type ) => {
 	return new UniformNode( value, nodeType );
 
 };
+
+/**
+ * TSL function for creating a uniform array from a typed array.
+ *
+ * @tsl
+ * @function
+ * @deprecated
+ * @param {TypedArray} value - Array-like buffer data.
+ * @param {string} type - The data type of a buffer element.
+ * @return {UniformNode}
+ */
+export function buffer( value, type ) {
+
+	warn( 'TSL: "buffer()" has been deprecated. Use "uniform()" with a typed array instead.' ); // @deprecated r188
+
+	return new UniformNode( value, type );
+
+}

@@ -62,7 +62,6 @@ export * from './accessors/Bitangent.js';
 export * from './accessors/ClippingNode.js';
 export * from './accessors/TangentUtils.js';
 export * from './accessors/BufferAttributeNode.js';
-export * from './accessors/BufferNode.js';
 export * from './accessors/BuiltinNode.js';
 export * from './accessors/Camera.js';
 export * from './accessors/VertexColorNode.js';

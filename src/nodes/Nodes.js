@@ -46,7 +46,6 @@ export { NodeUtils };
 
 // accessors
 export { default as BufferAttributeNode } from './accessors/BufferAttributeNode.js';
-export { default as BufferNode } from './accessors/BufferNode.js';
 export { default as BuiltinNode } from './accessors/BuiltinNode.js';
 export { default as ClippingNode } from './accessors/ClippingNode.js';
 export { default as CubeTextureNode } from './accessors/CubeTextureNode.js';

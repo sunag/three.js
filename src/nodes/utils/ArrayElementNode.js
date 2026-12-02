@@ -8,7 +8,7 @@ import Node from '../core/Node.js';
  * @param {Node} node - The node to check.
  * @return {boolean} Whether the node is a buffer-like array.
  */
-const isBufferArray = ( node ) => node.isBufferNode === true || node.isWorkgroupInfoNode === true;
+const isBufferArray = ( node ) => node.isStorageBufferNode === true || node.isArrayBufferNode === true || node.isWorkgroupInfoNode === true || ( node.isUniformNode === true && ArrayBuffer.isView( node.value ) );
 
 /**
  * Represents the element access on array-like nodes, e.g. vectors, matrices,
