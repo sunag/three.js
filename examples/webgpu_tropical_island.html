@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<title>three.js webgpu - tropical island</title>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
+		<meta property="og:title" content="three.js webgpu - tropical island">
+		<meta property="og:type" content="website">
+		<meta property="og:url" content="https://threejs.org/examples/webgpu_tropical_island.html">
+		<meta property="og:image" content="https://threejs.org/examples/screenshots/webgpu_tropical_island.jpg">
+		<link type="text/css" rel="stylesheet" href="example.css">
+	</head>
+	<body>
+
+		<div id="info">
+			<a href="https://threejs.org/" target="_blank" rel="noopener" class="logo-link"></a>
+
+			<div class="title-wrapper">
+				<a href="https://threejs.org/" target="_blank" rel="noopener">three.js</a><span>Tropical Island</span>
+			</div>
+
+			<small>
+				Physically based atmosphere (Hillaire 2020), FFT ocean (Tessendorf 2001, Bruneton et al. 2010) and coral sand.
+			</small>
+		</div>
+
+		<script type="importmap">
+			{
+				"imports": {
+					"three": "../build/three.webgpu.js",
+					"three/webgpu": "../build/three.webgpu.js",
+					"three/tsl": "../build/three.tsl.js",
+					"three/addons/": "./jsm/"
+				}
+			}
+		</script>
+
+		<script type="module">
+
+			import * as THREE from 'three/webgpu';
+			import {
+				Fn, cameraPosition, clamp, dot, exp, float, floor, fract, fwidth, instanceIndex, length, max, mix, mx_fractal_noise_float, mx_noise_float,
+				normalize, pass, positionGeometry, positionWorld, pow, reflect, sin, smoothstep, texture, textureStore, transformNormalToView, uniform, uvec2,
+				vec2, vec3, vec4
+			} from 'three/tsl';
+			import { bloom } from 'three/addons/tsl/display/BloomNode.js';
+
+			import { Inspector } from 'three/addons/inspector/Inspector.js';
+			import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+			import { Atmosphere } from 'three/addons/objects/Atmosphere.js';
+			import { OceanMesh } from 'three/addons/objects/OceanMesh.js';
+
+			const TERRAIN_SIZE = 3200; // m
+			const HEIGHTMAP_SIZE = 1024;
+			const TERRAIN_SEGMENTS = 1023;
+
+			let camera, scene, renderer, renderPipeline, controls, timer;
+			let atmosphere, ocean, sunLight, pmremGenerator, environment;
+
+			const parameters = {
+				elevation: 28,
+				azimuth: 205,
+				exposure: 6,
+				windSpeed: 7,
+				windDirection: 200,
+				turbidity: 1
+			};
+
+			const sunDirection = new THREE.Vector3();
+			const sunDirectionUniform = uniform( sunDirection );
+			const sunColor = uniform( new THREE.Color() );
+
+			let needsEnvironment = true;
+
+			init();
+
+			async function init() {
+
+				renderer = new THREE.WebGPURenderer( { antialias: true, reversedDepthBuffer: true } );
+				renderer.setPixelRatio( window.devicePixelRatio );
+				renderer.setSize( window.innerWidth, window.innerHeight );
+				renderer.toneMapping = THREE.NeutralToneMapping;
+				renderer.toneMappingExposure = parameters.exposure;
+				renderer.inspector = new Inspector();
+				document.body.appendChild( renderer.domElement );
+
+				await renderer.init();
+
+				timer = new THREE.Timer();
+				timer.connect( document );
+
+				scene = new THREE.Scene();
+
+				camera = new THREE.PerspectiveCamera( 55, window.innerWidth / window.innerHeight, 0.1, 60000 );
+				camera.position.set( 556, 2.2, 5 );
+
+				controls = new OrbitControls( camera, renderer.domElement );
+				controls.target.set( 600, 0.5, 60 );
+				controls.maxPolarAngle = Math.PI * 0.495;
+				controls.minDistance = 2;
+				controls.maxDistance = 1500;
+				controls.update();
+
+				// atmosphere: the sky, the aerial perspective of every material and the sunlight
+
+				atmosphere = new Atmosphere();
+
+				scene.backgroundNode = atmosphere.skyNode;
+				scene.fogNode = atmosphere.aerialPerspectiveNode;
+
+				pmremGenerator = new THREE.PMREMGenerator( renderer );
+
+				// the island: a heightmap baked once on the GPU
+
+				const heightmap = new THREE.StorageTexture( HEIGHTMAP_SIZE, HEIGHTMAP_SIZE );
+				heightmap.type = THREE.HalfFloatType;
+				heightmap.magFilter = heightmap.minFilter = THREE.LinearFilter;
+				heightmap.generateMipmaps = false;
+
+				renderer.compute( createIslandCompute( heightmap ) );
+
+				const heightmapNode = texture( heightmap );
+				const heightAt = ( xz ) => heightmapNode.sample( xz.div( TERRAIN_SIZE ).add( 0.5 ) ).level( 0 ).r;
+
+				// ocean
+
+				ocean = new OceanMesh( {
+					windSpeed: parameters.windSpeed,
+					windDirection: THREE.MathUtils.degToRad( parameters.windDirection ),
+					skyColor: ( direction ) => atmosphere.skyColor( direction ),
+					seabedHeight: heightAt
+				} );
+
+				scene.add( ocean );
+
+				// the sun, its light carrying the caustics and the absorption of the water to the sea floor
+
+				sunLight = new THREE.DirectionalLight();
+				sunLight.colorNode = sunColor.mul( ocean.sunlightNode( positionWorld ) );
+				scene.add( sunLight, sunLight.target );
+
+				// terrain
+
+				const terrain = createTerrain( heightAt );
+				scene.add( terrain );
+
+				// post-processing
+
+				renderPipeline = new THREE.RenderPipeline( renderer );
+
+				const scenePass = pass( scene, camera );
+				const scenePassColor = scenePass.getTextureNode( 'output' );
+
+				const bloomPass = bloom( scenePassColor, 0.12, 0.2, 2.5 );
+
+				renderPipeline.outputNode = scenePassColor.add( bloomPass );
+
+				// GUI
+
+				const gui = renderer.inspector.createParameters( 'Settings' );
+
+				const folderSky = gui.addFolder( 'Sky' );
+				folderSky.add( parameters, 'elevation', - 4, 90, 0.1 ).onChange( updateSun );
+				folderSky.add( parameters, 'azimuth', 0, 360, 0.1 ).onChange( updateSun );
+				folderSky.add( parameters, 'turbidity', 0.25, 5, 0.01 ).onChange( updateSun );
+				folderSky.add( parameters, 'exposure', 1, 40, 0.1 ).onChange( ( value ) => renderer.toneMappingExposure = value );
+
+				const folderOcean = gui.addFolder( 'Ocean' );
+				folderOcean.add( parameters, 'windSpeed', 1, 20, 0.1 ).name( 'wind speed' ).onChange( updateWind );
+				folderOcean.add( parameters, 'windDirection', 0, 360, 1 ).name( 'wind direction' ).onChange( updateWind );
+				folderOcean.add( ocean.waves.choppiness, 'value', 0, 1.5, 0.01 ).name( 'choppiness' );
+				folderOcean.add( ocean.waves, 'whitecaps', 0, 1, 0.01 );
+
+				const folderBloom = gui.addFolder( 'Bloom' );
+				folderBloom.add( bloomPass.strength, 'value', 0, 1, 0.01 ).name( 'strength' );
+
+				updateSun();
+
+				window.addEventListener( 'resize', onWindowResize );
+
+				renderer.setAnimationLoop( render );
+
+			}
+
+			function updateSun() {
+
+				const phi = THREE.MathUtils.degToRad( 90 - parameters.elevation );
+				const theta = THREE.MathUtils.degToRad( parameters.azimuth );
+
+				sunDirection.setFromSphericalCoords( 1, phi, theta );
+
+				atmosphere.sunDirection.value.copy( sunDirection );
+				atmosphere.mieScattering.value = 3.996e-3 * parameters.turbidity;
+				atmosphere.mieAbsorption.value = 0.444e-3 * parameters.turbidity;
+
+				// the sunlight at sea level
+				atmosphere.getSunTransmittance( 0, sunColor.value );
+
+				ocean.sunDirection.value.copy( sunDirection );
+				ocean.sunColor.value.copy( sunColor.value );
+
+				sunLight.position.copy( sunDirection );
+
+				// the sky lights the scene through an environment map, rendered when the sun moves
+				needsEnvironment = true;
+
+			}
+
+			function updateEnvironment() {
+
+				if ( environment !== undefined ) environment.dispose();
+
+				environment = pmremGenerator.fromScene( atmosphere.getEnvironmentScene() );
+				scene.environment = environment.texture;
+
+				needsEnvironment = false;
+
+			}
+
+			function updateWind() {
+
+				ocean.setSeaState( parameters.windSpeed, THREE.MathUtils.degToRad( parameters.windDirection ) );
+
+			}
+
+			/**
+			 * Height of the island (metres above the sea) as a function of the world xz: a
+			 * granite hill, a beach of coral sand, a lagoon behind a fringing reef, and the
+			 * fore-reef slope down to the deep sea.
+			 */
+			function createIslandCompute( heightmap ) {
+
+				return Fn( () => {
+
+					const x = instanceIndex.mod( HEIGHTMAP_SIZE ), y = instanceIndex.div( HEIGHTMAP_SIZE );
+					const p = vec2( x, y ).add( 0.5 ).div( HEIGHTMAP_SIZE ).sub( 0.5 ).mul( TERRAIN_SIZE ).toVar();
+
+					// an irregular coastline: distance from the shore, negative inland
+					const warp = vec2( mx_fractal_noise_float( vec3( p.mul( 0.0016 ), 0.3 ), 3 ), mx_fractal_noise_float( vec3( p.mul( 0.0016 ), 7.1 ), 3 ) );
+					const radius = length( p.add( warp.mul( 260 ) ) );
+					const coast = float( 650 ).mul( mx_fractal_noise_float( vec3( p.mul( 0.0009 ), 3.7 ), 2 ).mul( 0.25 ).add( 1 ) );
+					const s = radius.sub( coast ).toVar();
+
+					// land: the beach face rising at about 1:15 to the berm, then the hills
+					const beach = exp( s.min( 0 ).div( 40 ) ).oneMinus().mul( 2.6 );
+					const inland = clamp( s.negate().sub( 45 ).div( 520 ), 0, 1 );
+					const ridges = mx_fractal_noise_float( vec3( p.mul( 0.004 ), 1.3 ), 5 ).mul( 0.3 ).add( 0.75 ).max( 0.35 );
+					const hills = pow( inland, 1.25 ).mul( 135 ).mul( ridges );
+
+					// sea: the shoreface, the lagoon, the reef crest, the drop-off
+					const shoreface = exp( s.max( 0 ).div( 35 ).negate() ).oneMinus().mul( - 2.3 );
+					const patches = mx_fractal_noise_float( vec3( p.mul( 0.02 ), 5.3 ), 3 ).mul( 0.7 ).mul( smoothstep( 60, 120, s ) );
+					const reefAt = s.sub( 260 ).add( mx_noise_float( vec3( p.mul( 0.01 ), 2.2 ) ).mul( 25 ) );
+					const reef = exp( reefAt.div( 24 ).pow( 2 ).negate() ).mul( mx_noise_float( vec3( p.mul( 0.05 ), 9.1 ) ).mul( 0.5 ).add( 2.0 ) );
+					const dropOff = smoothstep( 275, 460, s ).mul( - 38 );
+
+					const height = beach.add( hills ).add( shoreface ).add( patches ).add( reef ).add( dropOff );
+
+					textureStore( heightmap, uvec2( x, y ), vec4( height, 0, 0, 1 ) );
+
+				} )().compute( HEIGHTMAP_SIZE * HEIGHTMAP_SIZE, [ 64 ] ).setName( 'Island heightmap' );
+
+			}
+
+			/**
+			 * The ground: coral sand from the sea floor to the berm, wet where the swash
+			 * reaches, then soil and rock on the hill.
+			 */
+			function createTerrain( heightAt ) {
+
+				const geometry = new THREE.PlaneGeometry( TERRAIN_SIZE, TERRAIN_SIZE, TERRAIN_SEGMENTS, TERRAIN_SEGMENTS );
+				geometry.rotateX( - Math.PI / 2 );
+
+				const material = new THREE.MeshStandardNodeMaterial();
+
+				material.positionNode = Fn( () => {
+
+					const p = positionGeometry.toVar();
+					return vec3( p.x, heightAt( p.xz ), p.z );
+
+				} )();
+
+				const texel = TERRAIN_SIZE / HEIGHTMAP_SIZE;
+
+				const xz = positionWorld.xz;
+				const h = positionWorld.y; // above the sea
+				const footprint = max( fwidth( xz.x ), fwidth( xz.y ) );
+
+				// sand: from the sea floor up to the berm, on gentle slopes
+				const slopeAt = Fn( () => {
+
+					const hx = heightAt( xz.add( vec2( texel, 0 ) ) ).sub( heightAt( xz.sub( vec2( texel, 0 ) ) ) );
+					const hz = heightAt( xz.add( vec2( 0, texel ) ) ).sub( heightAt( xz.sub( vec2( 0, texel ) ) ) );
+					return normalize( vec3( hx.negate(), texel * 2, hz.negate() ) );
+
+				} )();
+
+				const slope = slopeAt.y.oneMinus();
+				const vegetation = smoothstep( 3.2, 5.5, h.add( mx_noise_float( vec3( xz.mul( 0.08 ), 3.3 ) ).mul( 0.8 ) ) );
+				const sandy = smoothstep( 0.05, 0.12, slope ).oneMinus().mul( vegetation.oneMinus() );
+
+				// wet sand: saturated under the water and where the swash runs, damp above it
+				const swash = mx_noise_float( vec3( xz.mul( 0.15 ), 2.9 ) ).mul( 0.25 ).add( 0.45 );
+				const wetness = max( smoothstep( swash, swash.add( 0.6 ), h ).oneMinus().mul( 0.6 ), smoothstep( swash.sub( 0.05 ), swash, h ).oneMinus() ).mul( vegetation.oneMinus() );
+
+				// ripples: wind ripples on the dry sand, wave ripples on the sea floor, faded below a few pixels
+				const normal = Fn( () => {
+
+					const warp = mx_noise_float( vec3( xz.mul( 0.35 ), 0.5 ) ).toVar();
+					const wind = dot( xz, vec2( 0.8, 0.6 ) ).add( warp.mul( 0.4 ) );
+					const wave = dot( xz, vec2( - 0.45, 0.89 ) ).add( warp.mul( 0.9 ) );
+					const windRipple = sin( wind.mul( 2 * Math.PI / 0.11 ) ).mul( smoothstep( 0.5, 1.2, h ) ).mul( smoothstep( 0.01, 0.04, footprint ).oneMinus() ).mul( 0.12 );
+					const waveRipple = sin( wave.mul( 2 * Math.PI / 0.55 ) ).mul( smoothstep( - 0.8, - 0.2, h ).oneMinus() ).mul( smoothstep( 0.06, 0.25, footprint ).oneMinus() ).mul( 0.22 );
+					const ripples = vec2( 0.8, 0.6 ).mul( windRipple ).add( vec2( - 0.45, 0.89 ).mul( waveRipple ) ).mul( sandy );
+
+					return normalize( slopeAt.add( vec3( ripples.x, 0, ripples.y ) ) );
+
+				} )();
+
+				// albedos ( linear ): coral sand, soil, grass, granite
+				const albedo = Fn( () => {
+
+					const grain = mx_noise_float( vec3( xz.mul( 9 ), 1.7 ) ).mul( 0.5 ).add( 0.5 );
+					const broad = mx_fractal_noise_float( vec3( xz.mul( 0.05 ), 4.4 ), 3 ).mul( 0.08 ).add( 1 );
+					const sand = vec3( 0.6, 0.53, 0.4 ).mul( grain.mul( 0.12 ).add( 0.94 ) ).mul( broad );
+					const soil = vec3( 0.18, 0.12, 0.07 ).mul( broad );
+					const grass = mix( vec3( 0.05, 0.09, 0.025 ), vec3( 0.11, 0.12, 0.04 ), mx_noise_float( vec3( xz.mul( 0.03 ), 8.8 ) ).mul( 0.5 ).add( 0.5 ) );
+					const granite = vec3( 0.3, 0.27, 0.25 ).mul( mx_fractal_noise_float( vec3( xz.mul( 0.2 ), 6.1 ), 3 ).mul( 0.25 ).add( 1 ) );
+
+					const ground = mix( soil, grass, smoothstep( 0.15, 0.6, mx_noise_float( vec3( xz.mul( 0.012 ), 5.5 ) ).add( 0.5 ) ) );
+					const color = mix( sand, ground, vegetation ).toVar();
+					color.assign( mix( color, granite, smoothstep( 0.22, 0.4, slope ).mul( vegetation ) ) );
+
+					// Lekner and Dorf 1988: a water film on a diffuse surface of albedo A (n = 1.33) traps
+					// light by total internal reflection, which the surface absorbs more:
+					// A' = ( 1 - re )( 1 - ri ) A / ( 1 - ri A ), re = 0.066, ri = 1 - ( 1 - re ) / n² = 0.472
+					const wet = color.mul( 0.934 * 0.528 ).div( color.mul( - 0.472 ).add( 1 ) );
+
+					return mix( color, wet, wetness );
+
+				} )();
+
+				// Edwards 2013 ( the sand of Journey ): single grains that catch the sun as glints
+				const glint = Fn( () => {
+
+					const L = sunDirectionUniform;
+					const V = normalize( cameraPosition.sub( positionWorld ) );
+					const cell = floor( xz.mul( 60 ) );
+					const r1 = fract( sin( dot( cell, vec2( 12.9898, 78.233 ) ) ).mul( 43758.5453 ) );
+					const r2 = fract( sin( dot( cell, vec2( 39.3468, 11.135 ) ) ).mul( 24634.6345 ) );
+					const facet = normalize( normal.add( vec3( r1.sub( 0.5 ), 0, r2.sub( 0.5 ) ).mul( 1.2 ) ) );
+
+					return pow( max( dot( reflect( L.negate(), facet ), V ), 0 ), 800 ).mul( smoothstep( 0.004, 0.012, footprint ).oneMinus() ).mul( sandy ).mul( wetness.oneMinus() ).mul( 6 );
+
+				} )();
+
+				material.colorNode = albedo;
+				material.normalNode = transformNormalToView( normal );
+				// the swash leaves a film of water that reflects like a mirror
+				material.roughnessNode = mix( float( 0.92 ), float( 0.2 ), smoothstep( 0.9, 1, wetness ) );
+				material.emissiveNode = sunColor.mul( glint ).mul( ocean.sunlightNode( positionWorld ) ).mul( max( sunDirectionUniform.y, 0 ) );
+				// under the water the ambient light comes down through the water column
+				material.aoNode = ocean.ambientNode( positionWorld );
+
+				const mesh = new THREE.Mesh( geometry, material );
+				mesh.frustumCulled = false;
+
+				return mesh;
+
+			}
+
+			function onWindowResize() {
+
+				camera.aspect = window.innerWidth / window.innerHeight;
+				camera.updateProjectionMatrix();
+
+				renderer.setSize( window.innerWidth, window.innerHeight );
+
+			}
+
+			function render() {
+
+				timer.update();
+
+				const delta = Math.min( timer.getDelta(), 0.1 );
+
+				atmosphere.update( renderer, camera );
+				ocean.update( renderer, delta );
+
+				if ( needsEnvironment ) updateEnvironment();
+
+				renderPipeline.render();
+
+			}
+
+		</script>
+	</body>
+</html>

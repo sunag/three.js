@@ -171,6 +171,7 @@
 	"webgpu_shadowmap_array": [ "tile" ],
 	"webgpu_sky": [ "sun" ],
 	"webgpu_tonemapping": [ "gltf" ],
+	"webgpu_tropical_island": [ "atmosphere", "sky", "ocean", "water", "fft", "caustics", "sand" ],
 	"webgpu_tsl_compute_attractors_particles": [ "gpgpu" ],
 	"webgpu_upscaling_taau": [ "traa", "anti-aliasing" ],
 	"webgpu_video_frame": [ "webcodecs" ],
