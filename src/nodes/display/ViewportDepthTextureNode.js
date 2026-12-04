@@ -3,6 +3,7 @@ import { nodeProxy } from '../tsl/TSLBase.js';
 import { screenUV } from './ScreenNode.js';
 
 import { DepthTexture } from '../../textures/DepthTexture.js';
+import { DepthFormat, DepthStencilFormat, FloatType, UnsignedInt248Type, UnsignedIntType } from '../../constants.js';
 
 let _sharedDepthbuffer = null;
 
@@ -43,6 +44,46 @@ class ViewportDepthTextureNode extends ViewportTextureNode {
 		}
 
 		super( uvNode, levelNode, depthTexture );
+
+	}
+
+	updateBefore( frame ) {
+
+		// the copy needs the format of the depth buffer it is taken from: a render target's
+		// depth texture, or the default one ( 32-bit float with a reversed depth buffer )
+
+		const renderer = frame.renderer;
+		const renderTarget = renderer.getRenderTarget();
+		const source = renderTarget !== null ? renderTarget.depthTexture : null;
+
+		let type, format;
+
+		if ( source !== null ) {
+
+			type = source.type;
+			format = source.format;
+
+		} else {
+
+			const reversed = renderer.reversedDepthBuffer === true;
+			const stencil = renderTarget !== null ? renderTarget.stencilBuffer : renderer.stencil;
+
+			format = stencil ? DepthStencilFormat : DepthFormat;
+			type = reversed ? FloatType : ( stencil ? UnsignedInt248Type : UnsignedIntType );
+
+		}
+
+		const framebufferTexture = this.getTextureForReference( renderTarget !== null ? renderTarget : renderer.getCanvasTarget() );
+
+		if ( framebufferTexture.type !== type || framebufferTexture.format !== format ) {
+
+			framebufferTexture.type = type;
+			framebufferTexture.format = format;
+			framebufferTexture.needsUpdate = true;
+
+		}
+
+		return super.updateBefore( frame );
 
 	}
 
