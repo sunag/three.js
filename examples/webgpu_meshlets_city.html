@@ -74,7 +74,7 @@
 				pipeline: search.get( 'pipeline' ) || 'meshlet',
 				static: search.get( 'static' ) !== '0',
 				occlusion: search.get( 'occlusion' ) !== '0',
-				prepass: search.get( 'prepass' ) !== '0',
+				prepass: search.get( 'prepass' ) === '1', // the city is bound by its triangles, drawing them twice costs more than the shading it saves
 				meshlets: search.get( 'meshlets' ) === '1',
 				shadowLod: parseFloat( search.get( 'shadowLod' ) || '1' ),
 				lod: parseFloat( search.get( 'lod' ) || '1.5' ),

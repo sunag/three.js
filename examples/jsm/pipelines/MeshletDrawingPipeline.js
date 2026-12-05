@@ -4258,7 +4258,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 		/**
 		 * Whether the depth of the clusters drawn by the hardware rasterizer should be drawn before their material,
 		 * so the material is only evaluated once per pixel. Reduces the overdraw of expensive materials at the cost
-		 * of drawing the clusters twice.
+		 * of drawing the clusters twice, so it's slower in scenes bound by the number of triangles.
 		 *
 		 * @type {boolean}
 		 * @default false
