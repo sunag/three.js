@@ -831,10 +831,11 @@ class VisibilityBufferDrawingPipeline extends MeshletDrawingPipeline {
 	 * @param {number} [parameters.maxRasterSize=8] - The maximum screen-space size in pixels of triangles rasterized in software.
 	 * @param {boolean} [parameters.debug=false] - Whether the clusters should be shown with a flat color each instead of the material.
 	 * @param {boolean} [parameters.occlusionCulling=true] - Whether the clusters hidden by other clusters should be culled.
+	 * @param {boolean} [parameters.clusterHierarchy=false] - Whether the levels of detail of the geometries are a hierarchy of clusters.
 	 */
-	constructor( { lodThreshold, lodTransition, transitionScreenRadius, shadowLodThreshold, maxRasterSize = 8, debug, occlusionCulling } = {} ) {
+	constructor( { lodThreshold, lodTransition, transitionScreenRadius, shadowLodThreshold, maxRasterSize = 8, debug, occlusionCulling, clusterHierarchy } = {} ) {
 
-		super( { lodThreshold, lodTransition, transitionScreenRadius, shadowLodThreshold, debug, occlusionCulling } );
+		super( { lodThreshold, lodTransition, transitionScreenRadius, shadowLodThreshold, debug, occlusionCulling, clusterHierarchy } );
 
 		this._hardware = false;
 
