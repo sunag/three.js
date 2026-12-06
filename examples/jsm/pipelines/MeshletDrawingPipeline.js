@@ -66,6 +66,11 @@ const COUNTER_READBACK_INTERVAL = 30;
 const OCCLUSION_MIN_CULLED = 0.3;
 const OCCLUSION_PROBE_PROJECTIONS = 3;
 
+// the render order offset of the draws of the first phase of the occlusion culling, which are drawn into the main view
+// before the second phase, see MeshletCulling
+
+const FIRST_PHASE_ORDER = 10;
+
 // the two queues of a batch with a far material fit into the queue buffer at the smallest binding size of the devices
 
 const MAX_WORK_ITEMS = DEFAULT_MAX_BINDING_SIZE / 16 / 2;
@@ -764,10 +769,12 @@ function createOcclusion( width, height ) {
 	const hzbAttribute = new StorageBufferAttribute( new Float32Array( size ), 1 );
 	const hzbWrite = storage( hzbAttribute, 'float' );
 
-	// the texels at the border cover the remaining pixels, so odd sizes stay conservative
+	// the texels at the border cover the remaining pixels, so odd sizes stay conservative. the first level reads the
+	// farthest sample of multisampled depth textures
 
-	const computeNodes = levels.map( ( level, i ) => {
+	const createLevel = ( i, sourceTexture = null, samples = 1 ) => {
 
+		const level = levels[ i ];
 		const source = i > 0 ? levels[ i - 1 ] : { offset: 0, width, height };
 
 		return Fn( () => {
@@ -784,9 +791,19 @@ function createOcclusion( width, height ) {
 					const sourceX = min( x.mul( 2 ).add( j & 1 ), uint( source.width - 1 ) );
 					const sourceY = min( y.mul( 2 ).add( j >> 1 ), uint( source.height - 1 ) );
 
-					const value = i === 0 ? textureLoad( depthTexture, ivec2( sourceX, sourceY ) ).x : hzbWrite.element( sourceY.mul( source.width ).add( sourceX ).add( source.offset ) );
+					if ( i > 0 ) {
 
-					depth.assign( max( depth, value ) );
+						depth.assign( max( depth, hzbWrite.element( sourceY.mul( source.width ).add( sourceX ).add( source.offset ) ) ) );
+
+					} else {
+
+						for ( let k = 0; k < samples; k ++ ) {
+
+							depth.assign( max( depth, textureLoad( sourceTexture, ivec2( sourceX, sourceY ), samples > 1 ? int( k ) : null ).x ) );
+
+						}
+
+					}
 
 				}
 
@@ -796,7 +813,13 @@ function createOcclusion( width, height ) {
 
 		} )().compute( level.width * level.height ).setName( 'MeshletDrawingPipeline HZB' );
 
-	} );
+	};
+
+	const computeNodes = levels.map( ( level, i ) => createLevel( i, i === 0 ? depthTexture : null ) );
+
+	// the hierarchical depth of the depth of another render target of the same size, see getComputeNodes()
+
+	const sourceLevels = new Map();
 
 	const levelData = [];
 
@@ -819,9 +842,26 @@ function createOcclusion( width, height ) {
 		hzbLevelCount: uniform( levels.length, 'uint' ),
 		hzbSize: uniform( new Vector2( width, height ) ),
 		computeNodes,
+		getComputeNodes( sourceTexture, samples ) {
+
+			const key = sourceTexture.id + ':' + samples;
+
+			let nodes = sourceLevels.get( key );
+
+			if ( nodes === undefined ) {
+
+				nodes = [ createLevel( 0, sourceTexture, samples ), ...computeNodes.slice( 1 ) ];
+				sourceLevels.set( key, nodes );
+
+			}
+
+			return nodes;
+
+		},
 		dispose() {
 
 			for ( const computeNode of computeNodes ) computeNode.dispose();
+			for ( const nodes of sourceLevels.values() ) nodes[ 0 ].dispose();
 
 			target.dispose();
 			depthTexture.dispose();
@@ -865,14 +905,21 @@ class MeshletCulling {
 	 * @param {?Object} parameters.occlusion - The occlusion data of the view, if the clusters are occlusion culled.
 	 * @param {?Function} parameters.boundsNode - Returns the bounding sphere of the deformed positions.
 	 * @param {?Object} parameters.view - The view of the render list.
+	 * @param {boolean} [parameters.split=false] - Whether the clusters of the first phase of the occlusion culling can be drawn
+	 * into the main view, see rescueNodes.
 	 */
-	constructor( capacity, { shadow, occlusion, boundsNode, view } ) {
+	constructor( capacity, { shadow, occlusion, boundsNode, view, split = false } ) {
 
 		this.capacity = capacity;
 		this.shadow = shadow;
 		this.occlusion = occlusion;
 		this.boundsNode = boundsNode;
 		this.view = view;
+		this.split = split && occlusion !== null;
+
+		// the compute nodes of the second phase in the main view, dispatched by the first draw after the first phase, see rescue()
+
+		this.pendingRescue = null;
 
 		this.batches = [];
 		this.attributes = [];
@@ -1670,11 +1717,33 @@ class MeshletCulling {
 
 		const computeDrawArgs = createArgs( false, 'MeshletDrawingPipeline Draw Args' );
 
+		// the arguments of the clusters added by the second phase, which follow the clusters of the first phase in the queues
+
+		const computeRescueArgs = Fn( () => {
+
+			const base = instanceIndex.mul( 4 );
+			const first = args.element( base.add( this.prepassArgsBase ).add( 1 ) ).toVar();
+			const batch = instanceIndex.div( 2 );
+			const queue = instanceIndex.mod( 2 );
+			const queueCapacity = rowBits( batch, 0 ).w;
+			const dither = uint( row( batch, 2 ).w ).bitAnd( FLAG_DITHER ).notEqual( uint( 0 ) ).and( queue.equal( 1 ) );
+			const nearCount = min( countersRead.element( batch.mul( 2 ).add( 1 ) ), queueCapacity );
+			const count = min( countersRead.element( instanceIndex.add( 1 ) ), select( dither, queueCapacity.sub( nearCount ), queueCapacity ) );
+			const impostor = uint( row( batch, 2 ).w ).bitAnd( FLAG_IMPOSTOR_DRAW ).notEqual( uint( 0 ) );
+
+			args.element( base ).assign( select( impostor, uint( IMPOSTOR_VERTICES ), uint( MESHLET_SIZE * 3 ) ) );
+			args.element( base.add( 1 ) ).assign( select( count.greaterThan( first ), count.sub( first ), uint( 0 ) ) );
+			args.element( base.add( 2 ) ).assign( uint( 0 ) );
+			args.element( base.add( 3 ) ).assign( first );
+
+		} )().compute( capacity.batches * 2 ).setName( 'MeshletDrawingPipeline Rescue Args' );
+
 		if ( occlusion === null ) {
 
 			this.cullNodes = [ computeReset, computeCull, computeClusterArgs, createClusterCull( 'all' ) ];
 			this.computeNodes = [ computeDrawArgs ];
 			this.skipOcclusionNodes = [];
+			this.rescueNodes = [];
 
 		} else {
 
@@ -1703,8 +1772,15 @@ class MeshletCulling {
 
 			} )().compute( capacity.objects ).setName( 'MeshletDrawingPipeline Object Occlusion' );
 
+			const computeSecondCull = createClusterCull( 'second' );
+
 			this.cullNodes = [ computeReset, computeCull, computeClusterArgs, createClusterCull( 'first' ), createArgs( true, 'MeshletDrawingPipeline Occlusion Args' ) ];
-			this.computeNodes = [ computeObjectOcclusion, createClusterCull( 'second' ), computeDrawArgs ];
+			this.computeNodes = [ computeObjectOcclusion, computeSecondCull, computeDrawArgs ];
+
+			// the second phase in the main view: the hierarchical depth is built from the depth of the clusters of the first phase
+			// drawn into the main view, the draws of the queues draw the clusters added by the second phase
+
+			this.rescueNodes = [ computeObjectOcclusion, computeSecondCull, computeRescueArgs ];
 
 			// the culling without the occlusion, while it culls few clusters
 
@@ -2037,6 +2113,24 @@ class MeshletCulling {
 	}
 
 	/**
+	 * Dispatches the second phase of the occlusion culling in the main view, if it is pending: called by the draws of the
+	 * queues before they are drawn, after the draws of the first phase. The render pass is split by the compute call.
+	 *
+	 * @param {Renderer} renderer - The renderer.
+	 */
+	rescue( renderer ) {
+
+		if ( this.pendingRescue === null ) return;
+
+		const computeGroup = this.pendingRescue;
+
+		this.pendingRescue = null;
+
+		renderer.compute( computeGroup );
+
+	}
+
+	/**
 	 * Limits the dispatches to the allocated objects and batches.
 	 */
 	updateCounts() {
@@ -2095,7 +2189,7 @@ class MeshletCulling {
 	 */
 	dispose() {
 
-		for ( const computeNode of new Set( [ ...this.cullNodes, ...this.computeNodes, ...this.skipOcclusionNodes ] ) ) computeNode.dispose();
+		for ( const computeNode of new Set( [ ...this.cullNodes, ...this.computeNodes, ...this.skipOcclusionNodes, ...this.rescueNodes ] ) ) computeNode.dispose();
 		for ( const attribute of this.attributes ) attribute.dispose();
 
 		this.clusterDispatchAttribute.dispose();
@@ -2641,6 +2735,7 @@ class MeshletBatch {
 		this.meshes = [];
 		this.clusterMesh = null;
 		this.prepassMeshes = [];
+		this.firstPhaseMeshes = [];
 		this.computeNodes = [];
 
 		// the compute nodes dispatched before the culling when the objects changed, see getComputeNodesBefore()
@@ -2934,6 +3029,46 @@ class MeshletBatch {
 			// depth of every tile of the hierarchical depth, the level of detail error is within the error of the levels
 
 			if ( ditherClusterSource !== null ) this.prepassMeshes.push( this.createDepthMesh( culling.argsAttribute, ditherClusterSource, shared, side, this.getArgsOffset( 1, true ) ) );
+
+		}
+
+		// the occlusion culling in the main view: the draws of the queues draw the clusters added by the second phase, which
+		// is dispatched by the first of them. the same draws with the arguments of the first phase are drawn before, the
+		// impostors after, they are no occluders
+
+		if ( culling.split === true ) {
+
+			const firstGeometries = new Map();
+
+			for ( const mesh of this.meshes ) {
+
+				const indirect = this.indirectGeometries.find( ( entry ) => entry.geometry === mesh.geometry && entry.prepass === false );
+
+				if ( indirect === undefined ) continue;
+
+				let geometry = firstGeometries.get( mesh.geometry );
+
+				if ( geometry === undefined ) {
+
+					geometry = this.createPulledGeometry( culling.argsAttribute, this.getArgsOffset( indirect.queue, true ) );
+
+					for ( const name in mesh.geometry.attributes ) geometry.setAttribute( name, mesh.geometry.attributes[ name ] );
+
+					firstGeometries.set( mesh.geometry, geometry );
+
+				}
+
+				const firstMesh = new Mesh( geometry, mesh.material );
+				firstMesh.frustumCulled = false;
+				firstMesh.receiveShadow = mesh.receiveShadow;
+				firstMesh.renderOrder = this.impostorDraw === true ? mesh.renderOrder + 0.5 : mesh.renderOrder - FIRST_PHASE_ORDER;
+				firstMesh.drawOrder = mesh.renderOrder;
+
+				this.firstPhaseMeshes.push( firstMesh );
+
+				mesh.onBeforeRender = ( renderer ) => culling.rescue( renderer );
+
+			}
 
 		}
 
@@ -5241,6 +5376,20 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 	}
 
 	/**
+	 * Returns `true` if the clusters of the first phase of the occlusion culling can be drawn into the main view, so the
+	 * second phase reads its depth instead of drawing them again into the occlusion view. The draws of the second phase
+	 * start at the clusters of the first phase with the first instance of their indirect arguments.
+	 *
+	 * @private
+	 * @return {boolean} Whether the occlusion culling can be split.
+	 */
+	_supportsSplitOcclusion() {
+
+		return this.renderer.hasFeature( 'indirect-first-instance' );
+
+	}
+
+	/**
 	 * Returns `true` if the batches of the current render call draw the depth of the clusters before their material.
 	 *
 	 * @private
@@ -5591,7 +5740,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			if ( record.culling === null ) {
 
-				record.culling = new MeshletCulling( capacity, { shadow: this._shadowPass, occlusion, boundsNode, view } );
+				record.culling = new MeshletCulling( capacity, { shadow: this._shadowPass, occlusion, boundsNode, view, split: this._supportsSplitOcclusion() } );
 
 			} else {
 
@@ -5677,6 +5826,20 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 		record.occlusionProjections = occlusionActive === true && record.occlusionVisibility === culling.visibilityAttribute ? record.occlusionProjections + 1 : 0;
 		record.occlusionVisibility = culling.visibilityAttribute;
 
+		// the second phase in the main view needs the depth texture of the render target, and the draws of the first phase
+		// before the second phase in the order of the render list
+
+		const split = culling.split === true && occlusionActive === true && compile === false && renderTarget !== null && renderTarget.depthTexture !== null &&
+			( renderTarget.samples <= 1 || renderTarget.storeMultisampledDepthBuffer !== false ) && active.every( ( entry ) => entry.groupOrder === active[ 0 ].groupOrder );
+
+		culling.pendingRescue = null;
+
+		// the counters are complete after the second phase in the main view, they are read before the culling of the next projection
+
+		if ( culling.split === true && compile === false ) this._readCounters( record, active, record.occlusionMeasured );
+
+		record.occlusionMeasured = record.occlusionProjections >= OCCLUSION_PROBE_PROJECTIONS;
+
 		if ( occlusion !== null ) computeNodes.push( ...occlusion.computeNodes );
 		if ( view !== null && view.computeClear !== null ) computeNodes.push( view.computeClear );
 
@@ -5699,6 +5862,15 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 			renderer._compilationPromises.push( { computeNodes: [ ...cullNodes, ...computeNodes, ...skipNodes ] } );
 
 			if ( occlusion !== null ) this._renderOcclusionDepth( occlusion, active );
+
+		} else if ( occlusionActive === true && split === true ) {
+
+			// first phase, the clusters visible in the last frame are drawn into the main view. the second phase is dispatched
+			// by the draws of the queues once they are drawn, from the depth of the main view
+
+			renderer.compute( setComputeGroup( group, 'Meshlets / Occlusion First Phase', cullNodes ) );
+
+			culling.pendingRescue = setComputeGroup( record.rescueGroup, 'Meshlets / Occlusion Second Phase', occlusion.getComputeNodes( renderTarget.depthTexture, renderTarget.samples ), culling.rescueNodes, batchComputeNodes );
 
 		} else if ( occlusionActive === true ) {
 
@@ -5728,7 +5900,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		}
 
-		if ( compile === false ) this._readCounters( record, active, record.occlusionProjections >= OCCLUSION_PROBE_PROJECTIONS );
+		if ( compile === false && culling.split === false ) this._readCounters( record, active, record.occlusionMeasured );
 
 		for ( const entry of active ) {
 
@@ -5743,6 +5915,18 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 				if ( mesh.renderOrder > 0 && this.lodTransition === 0 ) continue;
 
 				super.pushRenderItem( renderList, mesh, mesh.geometry, mesh.material, entry.groupOrder, entry.z, null, entry.clippingContext );
+
+			}
+
+			if ( split === true ) {
+
+				for ( const mesh of batch.firstPhaseMeshes ) {
+
+					if ( mesh.drawOrder > 0 && this.lodTransition === 0 ) continue;
+
+					super.pushRenderItem( renderList, mesh, mesh.geometry, mesh.material, entry.groupOrder, entry.z, null, entry.clippingContext );
+
+				}
 
 			}
 
@@ -6195,7 +6379,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		if ( record === undefined ) {
 
-			record = { entries: [], lookup: new Map(), staticGroups: new Map(), view: null, culling: null, projectionId: - 1, staticInstanceCount: 0, poolVersion: - 1, clusterBudget: 0, needsResize: false, readback: null, readbackProjections: 0, lodBias: 1, occlusionSkipped: false, occlusionProjections: 0, occlusionVisibility: null };
+			record = { entries: [], lookup: new Map(), staticGroups: new Map(), view: null, culling: null, projectionId: - 1, staticInstanceCount: 0, poolVersion: - 1, clusterBudget: 0, needsResize: false, readback: null, readbackProjections: 0, lodBias: 1, occlusionSkipped: false, occlusionProjections: 0, occlusionVisibility: null, occlusionMeasured: false, rescueGroup: [] };
 
 			this._renderListBatches.set( renderList, record );
 			this._records.add( new WeakRef( record ) );
