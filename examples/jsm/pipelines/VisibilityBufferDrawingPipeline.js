@@ -851,6 +851,14 @@ class VisibilityBufferDrawingPipeline extends MeshletDrawingPipeline {
 
 	}
 
+	_supportsSplitOcclusion() {
+
+		// the visibility buffer is drawn before the main view
+
+		return false;
+
+	}
+
 	updateView( record, width, height ) {
 
 		// shadow passes are drawn by the hardware rasterizer of the base pipeline
