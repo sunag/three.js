@@ -5935,10 +5935,11 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 	}
 
 	/**
-	 * Reads the counters of the culling of a render list every interval of projections, without waiting for the
-	 * GPU. The visible clusters of the last frame which exceeded the budget of the clusters or the queue of a batch
-	 * were not drawn: the budgets grow and the culling is resized in the next projection. The first read of a budget
-	 * calibrates its estimate.
+	 * Reads the counters of the culling of a render list without waiting for the GPU, in each projection whose last
+	 * read is done. The visible clusters which exceeded the budget of the clusters or the queue of a batch were not
+	 * drawn: the budgets grow and the culling is resized in the next projection, so a jump of the camera doesn't drop
+	 * clusters for many frames. Every interval of projections, the read also measures the occlusion culling, and the
+	 * first of these reads calibrates the estimate of a budget.
 	 *
 	 * @private
 	 * @param {Object} record - The record of the render list.
@@ -5947,9 +5948,11 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 	 */
 	_readCounters( record, entries, occlusionMeasured ) {
 
-		if ( record.readback !== null || ++ record.readbackProjections < COUNTER_READBACK_INTERVAL ) return;
+		const measure = ++ record.readbackProjections >= COUNTER_READBACK_INTERVAL;
 
-		record.readbackProjections = 0;
+		if ( record.readback !== null ) return;
+
+		if ( measure === true ) record.readbackProjections = 0;
 
 		const culling = record.culling;
 		const attribute = culling.countersAttribute;
@@ -6013,7 +6016,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 					entry.queueBudget = Math.ceil( visible * CULLING_GROWTH );
 					exceeded = true;
 
-				} else if ( entry.queueMeasured === false ) {
+				} else if ( measure === true && entry.queueMeasured === false ) {
 
 					// the first measure replaces the budget of all clusters, the buffers shrink if much larger
 
@@ -6023,7 +6026,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 				}
 
-				entry.queueMeasured = true;
+				if ( measure === true ) entry.queueMeasured = true;
 
 			}
 
@@ -6049,7 +6052,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			}
 
-			if ( occlusionMeasured === true ) {
+			if ( measure === true && occlusionMeasured === true ) {
 
 				const occluded = counters[ culling.occludedCounter.value ];
 
