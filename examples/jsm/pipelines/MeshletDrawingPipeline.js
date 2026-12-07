@@ -5938,8 +5938,9 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 	 * Reads the counters of the culling of a render list without waiting for the GPU, in each projection whose last
 	 * read is done. The visible clusters which exceeded the budget of the clusters or the queue of a batch were not
 	 * drawn: the budgets grow and the culling is resized in the next projection, so a jump of the camera doesn't drop
-	 * clusters for many frames. Every interval of projections, the read also measures the occlusion culling, and the
-	 * first of these reads calibrates the estimate of a budget.
+	 * clusters for many frames. Every interval of projections, a read also measures the occlusion culling, and the
+	 * first of these reads calibrates the estimate of a budget. The reads of the interval have their own slot, so the
+	 * reads in between don't delay them.
 	 *
 	 * @private
 	 * @param {Object} record - The record of the render list.
@@ -5948,9 +5949,9 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 	 */
 	_readCounters( record, entries, occlusionMeasured ) {
 
-		const measure = ++ record.readbackProjections >= COUNTER_READBACK_INTERVAL;
+		const measure = record.readback === null && ++ record.readbackProjections >= COUNTER_READBACK_INTERVAL;
 
-		if ( record.readback !== null ) return;
+		if ( measure === false && record.budgetReadback !== null ) return;
 
 		if ( measure === true ) record.readbackProjections = 0;
 
@@ -5958,9 +5959,16 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 		const attribute = culling.countersAttribute;
 		const batches = entries.map( ( entry ) => [ entry, entry.batch, entry.batch.index, entry.batch.queueCapacity ] );
 
-		record.readback = this.renderer.getArrayBufferAsync( attribute ).then( ( buffer ) => {
+		const release = () => {
 
-			record.readback = null;
+			if ( measure === true ) record.readback = null;
+			else record.budgetReadback = null;
+
+		};
+
+		const readback = this.renderer.getArrayBufferAsync( attribute ).then( ( buffer ) => {
+
+			release();
 
 			// the counters of a culling which was resized or disposed since are not valid anymore
 
@@ -6070,11 +6078,10 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			}
 
-		} ).catch( () => {
+		} ).catch( release );
 
-			record.readback = null;
-
-		} );
+		if ( measure === true ) record.readback = readback;
+		else record.budgetReadback = readback;
 
 	}
 
@@ -6382,7 +6389,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		if ( record === undefined ) {
 
-			record = { entries: [], lookup: new Map(), staticGroups: new Map(), view: null, culling: null, projectionId: - 1, staticInstanceCount: 0, poolVersion: - 1, clusterBudget: 0, needsResize: false, readback: null, readbackProjections: 0, lodBias: 1, occlusionSkipped: false, occlusionProjections: 0, occlusionVisibility: null, occlusionMeasured: false, rescueGroup: [] };
+			record = { entries: [], lookup: new Map(), staticGroups: new Map(), view: null, culling: null, projectionId: - 1, staticInstanceCount: 0, poolVersion: - 1, clusterBudget: 0, needsResize: false, readback: null, budgetReadback: null, readbackProjections: 0, lodBias: 1, occlusionSkipped: false, occlusionProjections: 0, occlusionVisibility: null, occlusionMeasured: false, rescueGroup: [] };
 
 			this._renderListBatches.set( renderList, record );
 			this._records.add( new WeakRef( record ) );
