@@ -81,7 +81,8 @@
 				'Cluster Hierarchy': true,
 				'Software Raster Size': 8,
 				Debug: false,
-				'Pixel Ratio': 1
+				'Pixel Ratio': 1,
+				Camera: null // position and target of the camera moved by the controls
 			};
 
 			const options = Object.assign( {}, defaults, JSON.parse( localStorage.getItem( OPTIONS_KEY ) || '{}' ) );
@@ -230,7 +231,7 @@
 				camera = new THREE.PerspectiveCamera( 50, window.innerWidth / window.innerHeight, 0.01, 100000 );
 
 				controls = new OrbitControls( camera, renderer.domElement );
-				controls.addEventListener( 'change', resetSamples );
+				controls.addEventListener( 'change', onCameraChange );
 
 				scene = new THREE.Scene();
 				scene.background = new THREE.Color( 0x202020 );
@@ -278,9 +279,23 @@
 				gui.add( { 'Record Result': recordResult }, 'Record Result' );
 				gui.add( { 'Clear Results': clearResults }, 'Clear Results' );
 				gui.add( { 'Reset Options': resetOptions }, 'Reset Options' );
+				gui.add( { 'Copy View': copyView }, 'Copy View' );
+
+				const savedCamera = options.Camera;
 
 				updatePipelines();
 				updateScene();
+
+				if ( savedCamera !== null ) {
+
+					camera.position.fromArray( savedCamera, 0 );
+					controls.target.fromArray( savedCamera, 3 );
+					controls.update();
+
+					options.Camera = savedCamera;
+					saveOptions();
+
+				}
 
 				window.addEventListener( 'resize', onWindowResize );
 
@@ -376,6 +391,8 @@
 				controls.target.set( 0, 0, 0 );
 				controls.update();
 
+				options.Camera = null;
+
 				resetSamples();
 				saveOptions();
 
@@ -404,6 +421,23 @@
 			function saveOptions() {
 
 				localStorage.setItem( OPTIONS_KEY, JSON.stringify( options ) );
+
+			}
+
+			function onCameraChange() {
+
+				options.Camera = [ ...camera.position.toArray(), ...controls.target.toArray() ].map( ( value ) => Math.round( value * 1e4 ) / 1e4 );
+
+				resetSamples();
+				saveOptions();
+
+			}
+
+			// the options with the camera, to reproduce the view in another browser
+
+			function copyView() {
+
+				navigator.clipboard.writeText( JSON.stringify( options ) );
 
 			}
 
