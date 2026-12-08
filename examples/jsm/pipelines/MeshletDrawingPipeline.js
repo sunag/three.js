@@ -1049,6 +1049,7 @@ class MeshletCulling {
 
 			const lodLevel = uint( CULLED ).toVar();
 			const clusterCount = uint( 0 ).toVar();
+			const skippedClusters = uint( 0 ).toVar();
 			const transition = uint( 0 ).toVar();
 			const scaleBits = uint( 0 ).toVar();
 
@@ -1198,8 +1199,36 @@ class MeshletCulling {
 						const firstData = geometryRow( geometryIndex, firstBand.add( GEOMETRY_LOD_ROW ) );
 						const lastData = geometryRow( geometryIndex, lastBand.add( GEOMETRY_LOD_ROW ) );
 
+						// the clusters are sorted by the errors of their parents: the clusters of the first band whose parents are
+						// drawn at the closest distance are skipped, a binary search. the margin covers the scale of the cluster
+						// culling, rounded up to a half float
+
+						const minParentError = lodThreshold.mul( nearDistance ).div( errorScale.mul( 1.01 ) );
+						const bandChunk = geometryLevels.z.add( uint( firstData.x ).div( MESHLET_SIZE ) );
+						const high = uint( firstData.y ).div( MESHLET_SIZE ).toVar();
+
+						Loop( 16, () => {
+
+							If( skippedClusters.lessThan( high ), () => {
+
+								const middle = skippedClusters.add( high ).shiftRight( 1 );
+
+								If( chunkPool.element( bandChunk.add( middle ).mul( CHUNK_STRIDE ).add( 4 ) ).y.lessThanEqual( minParentError ), () => {
+
+									skippedClusters.assign( middle.add( 1 ) );
+
+								} ).Else( () => {
+
+									high.assign( middle );
+
+								} );
+
+							} );
+
+						} );
+
 						lodLevel.assign( firstBand );
-						clusterCount.assign( uint( lastData.x.add( lastData.y ).sub( firstData.x ) ).div( MESHLET_SIZE ) );
+						clusterCount.assign( uint( lastData.x.add( lastData.y ).sub( firstData.x ) ).div( MESHLET_SIZE ).sub( skippedClusters ) );
 
 					} ).Else( () => {
 
@@ -1312,9 +1341,11 @@ class MeshletCulling {
 			const base = workgroupBase.element( uint( 0 ) ).toVar();
 			const firstCluster = base.add( workgroupOffsets.element( localId.x ) ).sub( clusterCount ).toVar();
 
+			// the clusters of an object count from the first cluster of its level, the skipped clusters of a hierarchy included
+
 			If( slot.lessThan( objectEnd ), () => {
 
-				instanceRecord.element( slot ).assign( uvec4( firstCluster, lodLevel.bitOr( transition.shiftLeft( TRANSITION_SHIFT ) ).bitOr( batch.shiftLeft( 16 ) ), scaleBits, slotData ) );
+				instanceRecord.element( slot ).assign( uvec4( firstCluster.sub( skippedClusters ), lodLevel.bitOr( transition.shiftLeft( TRANSITION_SHIFT ) ).bitOr( batch.shiftLeft( 16 ) ), scaleBits, slotData ) );
 
 			} );
 

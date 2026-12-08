@@ -815,6 +815,8 @@ function buildHierarchy( sourceIndices, positions, simplifierAttributes ) {
 		const target = LOD_TARGETS[ Math.min( level + 1, LOD_TARGETS.length - 1 ) ];
 		const next = [];
 
+		let simplifiedGroups = 0;
+
 		for ( const group of groups ) {
 
 			const children = group.map( ( c ) => current[ c ] );
@@ -864,20 +866,18 @@ function buildHierarchy( sourceIndices, positions, simplifierAttributes ) {
 			const targetIndexCount = Math.floor( triangleCount / 2 ) * 3;
 			const [ simplified, simplifyError ] = MeshoptSimplifier.simplifyWithAttributes( indices, localPositions, 3, localAttributes, 5, target.weights, localLocked, targetIndexCount, Number.MAX_VALUE, [ 'ErrorAbsolute', 'Permissive' ] );
 
-			// the group stays a root of the hierarchy if the locked borders block the simplification
+			// the clusters of a group whose locked borders block the simplification are grouped again with other
+			// neighbors at the next level. roots below the top would keep their bands in the culling at every distance
 
 			if ( simplified.length === 0 || simplified.length > indices.length * MIN_LOD_REDUCTION ) {
 
-				for ( const cluster of children ) {
-
-					cluster.added = true;
-					all.push( cluster );
-
-				}
+				next.push( ...children );
 
 				continue;
 
 			}
+
+			simplifiedGroups ++;
 
 			const sphere = mergeSpheres( children.map( ( cluster ) => cluster.sphere ) );
 			const error = Math.max( simplifyError, ...children.map( ( cluster ) => cluster.error ) );
@@ -904,7 +904,7 @@ function buildHierarchy( sourceIndices, positions, simplifierAttributes ) {
 
 		}
 
-		if ( next.length === 0 ) break;
+		if ( simplifiedGroups === 0 ) break;
 
 		current = next;
 
@@ -941,10 +941,22 @@ function buildBands( clusters ) {
 	const levelCount = clusters.reduce( ( max, cluster ) => Math.max( max, cluster.level + 1 ), 0 );
 	const bandCount = Math.min( levelCount, LOD_TARGETS.length );
 	const bands = Array.from( { length: bandCount }, () => ( { clusters: [], error: Infinity, parentError: 0 } ) );
+	const sizes = new Array( bandCount ).fill( 0 );
 
-	for ( const cluster of clusters ) {
+	for ( const cluster of clusters ) sizes[ Math.min( bandCount - 1, Math.floor( cluster.level * bandCount / levelCount ) ) ] ++;
 
-		const band = bands[ Math.min( bandCount - 1, Math.floor( cluster.level * bandCount / levelCount ) ) ];
+	// the bands have the sizes of the levels, but hold the clusters sorted by the errors of their parents: the clusters
+	// an object can select at its distances are consecutive, also those of the groups simplified at a later level
+
+	const sorted = [ ...clusters ].sort( ( a, b ) => a.parentError - b.parentError );
+
+	let index = 0;
+
+	for ( const cluster of sorted ) {
+
+		while ( bands[ index ].clusters.length === sizes[ index ] ) index ++;
+
+		const band = bands[ index ];
 
 		band.clusters.push( cluster );
 		band.error = Math.min( band.error, cluster.error );
