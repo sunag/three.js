@@ -66,7 +66,13 @@ const COUNTER_READBACK_INTERVAL = 30;
 const OCCLUSION_MIN_CULLED = 0.3;
 const OCCLUSION_PROBE_PROJECTIONS = 3;
 
-const MAX_WORK_ITEMS = 1 << 20;
+// the two queues of a batch with a far material fit into the queue buffer at the smallest binding size of the devices
+
+const MAX_WORK_ITEMS = DEFAULT_MAX_BINDING_SIZE / 16 / 2;
+
+// the largest factor of the threshold of the level of detail while the visible clusters exceed the buffers
+
+const MAX_LOD_BIAS = 64;
 const MAX_WORKGROUPS = 65535;
 
 // the culling of all batches of a render list: one thread per cluster of the visible objects, the parameters of the
@@ -4087,11 +4093,12 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 		 * culling without waiting for the GPU. The values are updated every interval of frames, the triangles include the degenerate triangles which pad the clusters.
 		 * `transitionClusters` are the clusters of the dithered crossfades between levels of detail, included in `clusters`.
 		 * `impostors` are the camera-facing quads of the impostors drawn instead of the clusters of their objects.
+		 * `lodBias` is the factor of `lodThreshold` while the visible clusters exceed the largest buffers of the culling.
 		 *
-		 * @type {{clusters: number, triangles: number, transitionClusters: number, impostors: number}}
+		 * @type {{clusters: number, triangles: number, transitionClusters: number, impostors: number, lodBias: number}}
 		 * @readonly
 		 */
-		this.info = { clusters: 0, triangles: 0, transitionClusters: 0, impostors: 0 };
+		this.info = { clusters: 0, triangles: 0, transitionClusters: 0, impostors: 0, lodBias: 1 };
 
 		/**
 		 * Whether the clusters (meshlets) of the objects drawn by the GPU-driven pipeline should be shown
@@ -5274,7 +5281,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 		lodView.position.setFromMatrixPosition( camera.matrixWorld );
 		lodView.scale = camera.projectionMatrix.elements[ 5 ] * height / 2;
 		lodView.perspective = camera.isPerspectiveCamera === true ? 1 : 0;
-		lodView.threshold = this._shadowPass === true ? this.shadowLodThreshold : this.lodThreshold;
+		lodView.threshold = ( this._shadowPass === true ? this.shadowLodThreshold : this.lodThreshold ) * record.lodBias;
 		lodView.transition = this._shadowPass === true ? 0 : this.lodTransition;
 		lodView.minScreenRadius = this.minScreenRadius;
 		lodView.coarseScreenRadius = this.coarseScreenRadius;
@@ -5791,6 +5798,11 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 			let transitionDrawn = 0;
 			let impostorsDrawn = 0;
 
+			// the clusters beyond the largest buffers are not drawn: the threshold of the level of detail of the render list
+			// grows until they fit, and relaxes once they fit with room. the clusters grow with the inverse square of the threshold
+
+			let fill = counters[ 0 ] / Math.floor( this._getMaxBindingSize() / 4 );
+
 			if ( counters[ 0 ] > culling.capacity.clusters ) {
 
 				record.clusterBudget = Math.ceil( counters[ 0 ] * CULLING_GROWTH );
@@ -5821,6 +5833,8 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 				}
 
+				fill = Math.max( fill, visible / MAX_WORK_ITEMS );
+
 				if ( visible > queueCapacity ) {
 
 					entry.queueBudget = Math.ceil( visible * CULLING_GROWTH );
@@ -5840,6 +5854,16 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			}
 
+			if ( fill > 1 ) {
+
+				record.lodBias = Math.min( record.lodBias * Math.sqrt( fill ) * 1.1, MAX_LOD_BIAS );
+
+			} else if ( record.lodBias > 1 && fill < 0.5 ) {
+
+				record.lodBias = Math.max( 1, record.lodBias * 0.8 );
+
+			}
+
 			// the statistics of the main view
 
 			if ( culling.shadow === false ) {
@@ -5848,6 +5872,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 				this.info.triangles = drawn * MESHLET_SIZE;
 				this.info.transitionClusters = transitionDrawn;
 				this.info.impostors = impostorsDrawn;
+				this.info.lodBias = record.lodBias;
 
 			}
 
@@ -6181,7 +6206,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		if ( record === undefined ) {
 
-			record = { entries: [], lookup: new Map(), staticGroups: new Map(), view: null, culling: null, projectionId: - 1, staticInstanceCount: 0, poolVersion: - 1, clusterBudget: 0, needsResize: false, readback: null, readbackProjections: 0, occlusionSkipped: false, occlusionProjections: 0, occlusionVisibility: null };
+			record = { entries: [], lookup: new Map(), staticGroups: new Map(), view: null, culling: null, projectionId: - 1, staticInstanceCount: 0, poolVersion: - 1, clusterBudget: 0, needsResize: false, readback: null, readbackProjections: 0, lodBias: 1, occlusionSkipped: false, occlusionProjections: 0, occlusionVisibility: null };
 
 			this._renderListBatches.set( renderList, record );
 			this._records.add( new WeakRef( record ) );
