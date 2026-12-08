@@ -5641,20 +5641,9 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 		const batchComputeNodes = [];
 		const computeNodesBefore = [];
 
-		let instanceOffset = 0;
-
 		for ( const entry of active ) {
 
 			const batch = entry.batch;
-
-			// batches drawing into the view own a slice of its instance index range
-
-			if ( batch.instanceOffset !== undefined ) {
-
-				batch.instanceOffset.value = instanceOffset;
-				instanceOffset += entry.count;
-
-			}
 
 			// the transforms of static bundle groups are uploaded once per capture
 
@@ -6636,4 +6625,4 @@ function isSameObjects( a, b ) {
 
 }
 
-export { MeshletDrawingPipeline, MeshletBatch, cacheAttributes, createDebugMaterial, createDrawMaterial, createOcclusion, createDitherMask, CULLED, LOD_MASK };
+export { MeshletDrawingPipeline, MeshletBatch, cacheAttributes, createDebugMaterial, createDrawMaterial, createOcclusion, createDitherMask, getQueueCapacity, CULLED, LOD_MASK };
