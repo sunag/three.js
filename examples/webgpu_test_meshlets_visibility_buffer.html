@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<title>three.js webgpu - test visibility buffer</title>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
+		<link type="text/css" rel="stylesheet" href="example.css">
+		<style>
+			#stats {
+				position: absolute;
+				top: 80px;
+				left: 10px;
+				padding: 8px 10px;
+				font: 12px/1.5 monospace;
+				color: #fff;
+				background: rgba( 0, 0, 0, 0.6 );
+				white-space: pre;
+				pointer-events: none;
+			}
+		</style>
+	</head>
+	<body>
+		<div id="info">
+			<a href="https://threejs.org/" target="_blank" rel="noopener" class="logo-link"></a>
+			<div class="title-wrapper">
+				<a href="https://threejs.org/" target="_blank" rel="noopener">three.js</a><span>Visibility Buffer Test</span>
+			</div>
+			<small>GPU time of the meshlet drawing pipelines with a static camera.</small>
+		</div>
+		<div id="stats"></div>
+
+		<script type="importmap">
+			{
+				"imports": {
+					"three": "../src/Three.WebGPU.js",
+					"three/webgpu": "../src/Three.WebGPU.js",
+					"three/tsl": "../src/Three.TSL.js",
+					"three/addons/": "./jsm/"
+				}
+			}
+		</script>
+
+		<script type="module">
+
+			import * as THREE from 'three/webgpu';
+			import { float, instanceIndex, normalWorld, positionGeometry, positionLocal, rotate, vec3 } from 'three/tsl';
+
+			import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+			import { MeshletDrawingPipeline } from 'three/addons/pipelines/MeshletDrawingPipeline.js';
+			import { VisibilityBufferDrawingPipeline } from 'three/addons/pipelines/VisibilityBufferDrawingPipeline.js';
+			import { GUI } from 'three/addons/libs/lil-gui.module.min.js';
+
+			// the options and the recorded results are kept between reloads, so the same scene can be measured in another branch
+
+			const OPTIONS_KEY = 'webgpu_test_meshlets_visibility_buffer.options';
+			const RESULTS_KEY = 'webgpu_test_meshlets_visibility_buffer.results';
+
+			const SPACING = 3;
+			const MAX_SAMPLES = 600;
+			const WARMUP_FRAMES = 30;
+
+			// torus knot segments ( tubular, radial ), two triangles per segment
+
+			const TRIANGLES = {
+				'2K': [ 128, 8 ],
+				'32K': [ 512, 32 ],
+				'128K': [ 1024, 64 ],
+				'512K': [ 2048, 128 ]
+			};
+
+			const defaults = {
+				Pipeline: 'Visibility Buffer',
+				'Triangles per Object': '32K',
+				Objects: 256,
+				'Camera Distance': 0.6,
+				'LOD Threshold': 1,
+				Material: 'Basic',
+				'Position Node': false,
+				'Triangle Culling': true,
+				'Occlusion Culling': false,
+				'Cluster Hierarchy': true,
+				'Software Raster Size': 8,
+				Debug: false,
+				'Pixel Ratio': 1
+			};
+
+			const options = Object.assign( {}, defaults, JSON.parse( localStorage.getItem( OPTIONS_KEY ) || '{}' ) );
+			const results = JSON.parse( localStorage.getItem( RESULTS_KEY ) || '[]' );
+
+			// the GPU time of a frame is the time in which at least one of its render and compute passes runs. the time from the
+			// start of the first pass to the end of the last one, as measured by GPUTimer, also counts the GPU waiting for the CPU
+			// between the submits, which hides the cost of light scenes. the passes can overlap, so their durations aren't summed
+
+			class PassTimer {
+
+				constructor( device ) {
+
+					this.device = device;
+					this.maxPasses = 1024;
+					this.querySet = device.createQuerySet( { type: 'timestamp', count: this.maxPasses * 2 } );
+					this.resolveBuffer = device.createBuffer( { size: this.maxPasses * 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC } );
+					this.readBuffers = [];
+					this.passes = 0;
+					this.active = false;
+
+					const timer = this;
+
+					const beginRenderPass = GPUCommandEncoder.prototype.beginRenderPass;
+					const beginComputePass = GPUCommandEncoder.prototype.beginComputePass;
+
+					GPUCommandEncoder.prototype.beginRenderPass = function ( descriptor ) {
+
+						return beginRenderPass.call( this, timer.addPass( descriptor ) );
+
+					};
+
+					GPUCommandEncoder.prototype.beginComputePass = function ( descriptor = {} ) {
+
+						return beginComputePass.call( this, timer.addPass( descriptor ) );
+
+					};
+
+				}
+
+				addPass( descriptor ) {
+
+					if ( this.active === false || this.passes === this.maxPasses ) return descriptor;
+
+					const index = this.passes ++ * 2;
+
+					return { ...descriptor, timestampWrites: { querySet: this.querySet, beginningOfPassWriteIndex: index, endOfPassWriteIndex: index + 1 } };
+
+				}
+
+				begin() {
+
+					this.passes = 0;
+					this.active = true;
+
+				}
+
+				async end() {
+
+					this.active = false;
+
+					const { device, passes } = this;
+
+					if ( passes === 0 ) return 0;
+
+					const size = passes * 16;
+					const readBuffer = this.readBuffers.pop() || device.createBuffer( { size: this.maxPasses * 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST } );
+
+					const encoder = device.createCommandEncoder();
+					encoder.resolveQuerySet( this.querySet, 0, passes * 2, this.resolveBuffer, 0 );
+					encoder.copyBufferToBuffer( this.resolveBuffer, 0, readBuffer, 0, size );
+					device.queue.submit( [ encoder.finish() ] );
+
+					await readBuffer.mapAsync( GPUMapMode.READ, 0, size );
+
+					const times = new BigUint64Array( readBuffer.getMappedRange( 0, size ) );
+
+					const intervals = [];
+
+					for ( let i = 0; i < times.length; i += 2 ) {
+
+						if ( times[ i + 1 ] > times[ i ] ) intervals.push( [ times[ i ], times[ i + 1 ] ] );
+
+					}
+
+					readBuffer.unmap();
+
+					intervals.sort( ( a, b ) => ( a[ 0 ] < b[ 0 ] ? - 1 : a[ 0 ] > b[ 0 ] ? 1 : 0 ) );
+
+					let total = 0;
+					let end = 0n;
+
+					for ( const [ begin, finish ] of intervals ) {
+
+						if ( finish <= end ) continue;
+
+						total += Number( finish - ( begin > end ? begin : end ) );
+						end = finish;
+
+					}
+
+					this.readBuffers.push( readBuffer );
+
+					return total / 1e6;
+
+				}
+
+			}
+
+			const geometries = new Map();
+			const gpuSamples = [];
+			const cpuSamples = [];
+
+			const statsElement = document.getElementById( 'stats' );
+
+			let camera, scene, renderer, controls, timer;
+			let pipelines, standardPipeline, rasterizer;
+			let mesh = null;
+			let frames = 0;
+			let generation = 0;
+
+			init();
+
+			async function init() {
+
+				renderer = new THREE.WebGPURenderer();
+				renderer.setPixelRatio( options[ 'Pixel Ratio' ] );
+				renderer.setSize( window.innerWidth, window.innerHeight );
+				document.body.appendChild( renderer.domElement );
+
+				pipelines = {
+					'Visibility Buffer': new VisibilityBufferDrawingPipeline( { clusterHierarchy: options[ 'Cluster Hierarchy' ] } ),
+					'Meshlet': new MeshletDrawingPipeline( { clusterHierarchy: options[ 'Cluster Hierarchy' ] } )
+				};
+
+				standardPipeline = renderer.drawingPipeline;
+
+				// the visibility buffer of dev rasterizes the small triangles in software, the one of the branch in hardware
+
+				rasterizer = 'maxRasterSize' in pipelines[ 'Visibility Buffer' ] ? 'software raster' : 'hardware raster';
+
+				await renderer.init();
+
+				timer = new PassTimer( renderer.backend.device );
+
+				camera = new THREE.PerspectiveCamera( 50, window.innerWidth / window.innerHeight, 0.01, 100000 );
+
+				controls = new OrbitControls( camera, renderer.domElement );
+				controls.addEventListener( 'change', resetSamples );
+
+				scene = new THREE.Scene();
+				scene.background = new THREE.Color( 0x202020 );
+
+				scene.add( new THREE.HemisphereLight( 0xffffff, 0x404040, 1 ) );
+
+				const light = new THREE.DirectionalLight( 0xffffff, 2 );
+				light.position.set( 1, 2, 1 );
+				scene.add( light );
+
+				// parameters
+
+				const gui = new GUI();
+
+				gui.add( options, 'Pipeline', [ 'Visibility Buffer', 'Meshlet', 'Basic' ] ).onChange( updatePipelines );
+				gui.add( options, 'Triangles per Object', Object.keys( TRIANGLES ) ).onChange( updateScene );
+				gui.add( options, 'Objects', [ 1, 16, 256, 4096, 16384 ] ).onChange( updateScene );
+				gui.add( options, 'Camera Distance', 0.05, 3, 0.01 ).onChange( updateCamera );
+				gui.add( options, 'LOD Threshold', 0.25, 8, 0.25 ).onChange( updatePipelines );
+				gui.add( options, 'Material', [ 'Basic', 'Standard' ] ).onChange( updateScene );
+				gui.add( options, 'Position Node' ).onChange( updateScene );
+				const triangleCulling = gui.add( options, 'Triangle Culling' ).onChange( updatePipelines );
+				if ( 'triangleCulling' in pipelines.Meshlet === false ) triangleCulling.hide();
+
+				gui.add( options, 'Occlusion Culling' ).onChange( updatePipelines );
+
+				// the clusters of the geometries are built once per pipeline, so the page is reloaded
+
+				const clusterHierarchy = gui.add( options, 'Cluster Hierarchy' ).onChange( () => {
+
+					saveOptions();
+					location.reload();
+
+				} );
+
+				if ( 'clusterHierarchy' in pipelines.Meshlet === false ) clusterHierarchy.hide();
+
+
+				const rasterSize = gui.add( options, 'Software Raster Size', 0, 64, 1 ).onChange( updatePipelines );
+				if ( rasterizer !== 'software raster' ) rasterSize.hide();
+
+				gui.add( options, 'Debug' ).onChange( updatePipelines );
+				gui.add( options, 'Pixel Ratio', 0.5, 2, 0.25 ).onChange( onWindowResize );
+
+				gui.add( { 'Record Result': recordResult }, 'Record Result' );
+				gui.add( { 'Clear Results': clearResults }, 'Clear Results' );
+				gui.add( { 'Reset Options': resetOptions }, 'Reset Options' );
+
+				updatePipelines();
+				updateScene();
+
+				window.addEventListener( 'resize', onWindowResize );
+
+				renderer.setAnimationLoop( animate );
+
+			}
+
+			function getGeometry( key ) {
+
+				let geometry = geometries.get( key );
+
+				if ( geometry === undefined ) {
+
+					const [ tubular, radial ] = TRIANGLES[ key ];
+
+					geometry = new THREE.TorusKnotGeometry( 0.8, 0.3, tubular, radial );
+					geometries.set( key, geometry );
+
+				}
+
+				return geometry;
+
+			}
+
+			function createMaterial() {
+
+				let material;
+
+				if ( options.Material === 'Standard' ) {
+
+					material = new THREE.MeshStandardNodeMaterial( { color: 0xd0a070, roughness: 0.4, metalness: 0.2 } );
+
+				} else {
+
+					material = new THREE.MeshBasicNodeMaterial();
+					material.colorNode = normalWorld.mul( 0.5 ).add( 0.5 );
+
+				}
+
+				// a static rotation per instance: a position node turns off the triangle culling
+
+				if ( options[ 'Position Node' ] === true ) {
+
+					material.positionNode = positionLocal.add( rotate( positionGeometry, vec3( 0, float( instanceIndex ), 0 ) ).sub( positionGeometry ) );
+
+				}
+
+				return material;
+
+			}
+
+			function updateScene() {
+
+				if ( mesh !== null ) {
+
+					scene.remove( mesh );
+					mesh.material.dispose();
+					mesh.dispose();
+
+				}
+
+				const count = options.Objects;
+				const side = Math.ceil( Math.sqrt( count ) );
+
+				mesh = new THREE.InstancedMesh( getGeometry( options[ 'Triangles per Object' ] ), createMaterial(), count );
+				mesh.frustumCulled = false; // culled per instance by the pipelines
+
+				const matrix = new THREE.Matrix4();
+
+				for ( let i = 0; i < count; i ++ ) {
+
+					const x = ( i % side - ( side - 1 ) / 2 ) * SPACING;
+					const z = ( Math.floor( i / side ) - ( side - 1 ) / 2 ) * SPACING;
+
+					matrix.makeRotationY( i * 2.4 ).setPosition( x, 0, z );
+					mesh.setMatrixAt( i, matrix );
+
+				}
+
+				scene.add( mesh );
+
+				updateCamera();
+				saveOptions();
+
+			}
+
+			function updateCamera() {
+
+				const side = Math.ceil( Math.sqrt( options.Objects ) );
+				const distance = Math.max( side * SPACING, 4 ) * options[ 'Camera Distance' ];
+
+				camera.position.set( 0, distance * 0.5, distance );
+				controls.target.set( 0, 0, 0 );
+				controls.update();
+
+				resetSamples();
+				saveOptions();
+
+			}
+
+			function updatePipelines() {
+
+				for ( const pipeline of Object.values( pipelines ) ) {
+
+					pipeline.lodThreshold = options[ 'LOD Threshold' ];
+					pipeline.triangleCulling = options[ 'Triangle Culling' ];
+					pipeline.occlusionCulling = options[ 'Occlusion Culling' ];
+					pipeline.debug = options.Debug;
+
+					if ( 'maxRasterSize' in pipeline ) pipeline.maxRasterSize = options[ 'Software Raster Size' ];
+
+				}
+
+				renderer.drawingPipeline = options.Pipeline === 'Basic' ? standardPipeline : pipelines[ options.Pipeline ];
+
+				resetSamples();
+				saveOptions();
+
+			}
+
+			function saveOptions() {
+
+				localStorage.setItem( OPTIONS_KEY, JSON.stringify( options ) );
+
+			}
+
+			function resetOptions() {
+
+				Object.assign( options, defaults );
+				saveOptions();
+				location.reload();
+
+			}
+
+			function resetSamples() {
+
+				gpuSamples.length = 0;
+				cpuSamples.length = 0;
+				frames = 0;
+				generation ++;
+
+			}
+
+			function percentile( samples, p ) {
+
+				if ( samples.length === 0 ) return 0;
+
+				const sorted = [ ...samples ].sort( ( a, b ) => a - b );
+
+				return sorted[ Math.min( sorted.length - 1, Math.floor( sorted.length * p ) ) ];
+
+			}
+
+			function getLabel() {
+
+				const pipeline = options.Pipeline === 'Visibility Buffer' ? 'VB ' + rasterizer + ( rasterizer === 'software raster' ? ' ' + options[ 'Software Raster Size' ] + 'px' : '' ) : options.Pipeline;
+
+				return `${ pipeline } | ${ options[ 'Triangles per Object' ] } x ${ options.Objects } | dist ${ options[ 'Camera Distance' ] } | lod ${ options[ 'LOD Threshold' ] } | ${ options.Material }${ options[ 'Position Node' ] ? ' | position node' : '' }${ options[ 'Triangle Culling' ] || 'triangleCulling' in pipelines.Meshlet === false ? '' : ' | no tri cull' }${ options[ 'Occlusion Culling' ] ? ' | occlusion' : '' }${ options[ 'Cluster Hierarchy' ] && 'clusterHierarchy' in pipelines.Meshlet ? ' | hierarchy' : '' }${ options.Debug ? ' | debug' : '' } | pr ${ options[ 'Pixel Ratio' ] }`;
+
+			}
+
+			function recordResult() {
+
+				if ( gpuSamples.length === 0 ) return;
+
+				results.push( `${ percentile( gpuSamples, 0.5 ).toFixed( 3 ) } ms (p10 ${ percentile( gpuSamples, 0.1 ).toFixed( 3 ) }, n ${ gpuSamples.length })  ${ getLabel() }` );
+				localStorage.setItem( RESULTS_KEY, JSON.stringify( results ) );
+
+			}
+
+			function clearResults() {
+
+				results.length = 0;
+				localStorage.removeItem( RESULTS_KEY );
+
+			}
+
+			function updateStats() {
+
+				const pipeline = renderer.drawingPipeline;
+				const info = pipeline.info !== undefined ? `visible clusters ${ pipeline.info.clusters.toLocaleString() }${ pipeline.info.lodBias > 1 ? `  lod bias ${ pipeline.info.lodBias.toFixed( 2 ) }` : '' }` : '';
+
+				const lines = [
+					`${ getLabel() }`,
+					`GPU median ${ percentile( gpuSamples, 0.5 ).toFixed( 3 ) } ms  p10 ${ percentile( gpuSamples, 0.1 ).toFixed( 3 ) } ms  ( ${ gpuSamples.length } frames )`,
+					`CPU median ${ percentile( cpuSamples, 0.5 ).toFixed( 3 ) } ms`,
+					`triangles ${ ( mesh.count * mesh.geometry.index.count / 3 ).toLocaleString() }  ${ info }`
+				];
+
+				if ( results.length > 0 ) lines.push( '', 'results:', ...results );
+
+				statsElement.textContent = lines.join( '\n' );
+
+			}
+
+			function onWindowResize() {
+
+				camera.aspect = window.innerWidth / window.innerHeight;
+				camera.updateProjectionMatrix();
+
+				renderer.setPixelRatio( options[ 'Pixel Ratio' ] );
+				renderer.setSize( window.innerWidth, window.innerHeight );
+
+				resetSamples();
+				saveOptions();
+
+			}
+
+			function render() {
+
+				timer.begin();
+
+				const start = performance.now();
+
+				renderer.render( scene, camera );
+
+				cpuSamples.push( performance.now() - start );
+				if ( cpuSamples.length > MAX_SAMPLES ) cpuSamples.shift();
+
+				const sampleGeneration = generation;
+
+				timer.end().then( ( result ) => {
+
+					if ( sampleGeneration !== generation ) return; // reset since the measurement
+
+					gpuSamples.push( result );
+					if ( gpuSamples.length > MAX_SAMPLES ) gpuSamples.shift();
+
+				} );
+
+			}
+
+			function animate() {
+
+				// the first frames after a change build the meshlets and the pipelines
+
+				if ( ++ frames <= WARMUP_FRAMES ) {
+
+					renderer.render( scene, camera );
+
+				} else {
+
+					render();
+
+				}
+
+				if ( frames % 10 === 0 ) updateStats();
+
+			}
+
+		</script>
+	</body>
+</html>
