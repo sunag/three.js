@@ -1047,6 +1047,11 @@ class MeshletCulling {
 		this.cameraZoom = uniform( 1.0 );
 		this.viewSize = uniform( new Vector2() );
 
+		// the depth of perspective views as the distance to the far plane, x + y / w with the w of the clip position: the
+		// z of the clip position doesn't separate distant surfaces with the precision of floats
+
+		this.farDepth = uniform( new Vector2() );
+
 		// the view selecting the level of detail, orthographic views select it independent of the distance
 
 		this.lodPosition = uniform( new Vector3() );
@@ -1220,12 +1225,14 @@ class MeshletCulling {
 
 						// the bands of the cluster hierarchy whose clusters can be drawn at the distances of the object: the smallest
 						// error of their clusters is small enough at the farthest distance and the largest error of their parents
-						// isn't at the closest. the bands are consecutive, the cluster culling selects the clusters
+						// isn't at the closest. the bands are consecutive, the cluster culling selects the clusters. the margin of the
+						// errors of the parents covers the scale of the cluster culling, rounded up to a half float
 
 						const perspective = lodPerspective.greaterThan( 0.5 );
 						const nearDistance = select( perspective, max( 0.01, centerDistance.sub( radius.mul( 2 ) ) ), float( 1.0 ) );
 						const farDistance = select( perspective, centerDistance.add( radius.mul( 2 ) ), float( 1.0 ) );
 						const errorScale = scale.mul( lodScale );
+						const parentErrorScale = errorScale.mul( 1.01 );
 						const firstBand = lodCount.toVar();
 						const lastBand = uint( 0 ).toVar();
 
@@ -1233,7 +1240,7 @@ class MeshletCulling {
 
 							const bandData = geometryRow( geometryIndex, band.add( GEOMETRY_LOD_ROW ) );
 
-							If( bandData.z.mul( errorScale ).div( farDistance ).lessThanEqual( lodThreshold ).and( bandData.w.mul( errorScale ).div( nearDistance ).greaterThan( lodThreshold ) ), () => {
+							If( bandData.z.mul( errorScale ).div( farDistance ).lessThanEqual( lodThreshold ).and( bandData.w.mul( parentErrorScale ).div( nearDistance ).greaterThan( lodThreshold ) ), () => {
 
 								firstBand.assign( min( firstBand, band ) );
 								lastBand.assign( band );
@@ -1253,10 +1260,9 @@ class MeshletCulling {
 						const lastData = geometryRow( geometryIndex, lastBand.add( GEOMETRY_LOD_ROW ) );
 
 						// the clusters are sorted by the errors of their parents: the clusters of the first band whose parents are
-						// drawn at the closest distance are skipped, a binary search. the margin covers the scale of the cluster
-						// culling, rounded up to a half float
+						// drawn at the closest distance are skipped, a binary search
 
-						const minParentError = lodThreshold.mul( nearDistance ).div( errorScale.mul( 1.01 ) );
+						const minParentError = lodThreshold.mul( nearDistance ).div( parentErrorScale );
 						const bandChunk = geometryLevels.z.add( uint( firstData.x ).div( MESHLET_SIZE ) );
 						const high = uint( firstData.y ).div( MESHLET_SIZE ).toVar();
 
@@ -2165,6 +2171,12 @@ class MeshletCulling {
 		this.cameraZoom.value = camera.zoom;
 		this.viewSize.value.set( width, height );
 
+		// the projection matrix of the shaders has the precision of floats
+
+		const projection = camera.projectionMatrix.elements;
+
+		this.farDepth.value.set( 1 + Math.fround( projection[ 10 ] ), - projection[ 14 ] );
+
 		this.lodPosition.value.copy( lodView.position );
 		this.lodScale.value = lodView.scale;
 		this.lodPerspective.value = lodView.perspective;
@@ -3009,7 +3021,7 @@ class MeshletBatch {
 		const shared = {
 			createAttribute, clusters, material, renderer, receiveShadow, debug, shadow, depthPrepass, capacity,
 			position, normal, vertexUv, hasAttribute, attribute, indexBuffer, instanceWorld, instanceMvp, instanced: gpuTransform, objectWorld, instanceLocal, instanceData,
-			workQueue, workQueueCountRead, maxWorkItems, projScreenMatrix: culling.projScreenMatrix, viewSize: culling.viewSize,
+			workQueue, workQueueCountRead, maxWorkItems, projScreenMatrix: culling.projScreenMatrix, viewSize: culling.viewSize, farDepth: culling.farDepth,
 			clusterSource, farClusterSource, ditherClusterSource, ditherTransition
 		};
 
@@ -5284,7 +5296,9 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 	 */
 	updateView( record, width, height ) {
 
-		const occlusion = this.occlusionCulling === true && this._shadowPass === false;
+		// a render list whose clusters don't fit into the buffer of their visibility is culled without the occlusion culling
+
+		const occlusion = this.occlusionCulling === true && this._shadowPass === false && record.occlusionOverflow === false;
 
 		let view = record.view;
 
@@ -5738,6 +5752,12 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			const capacity = this._getCullingCapacity( active, active.map( ( entry ) => capacities.get( entry ) ), occlusion !== null, this._shadowPass, record.clusterBudget );
 
+			// the view is created without the occlusion culling in the next projection, which draws the render list again
+
+			record.occlusionOverflow = capacity.visibilityFits === false;
+
+			if ( record.occlusionOverflow === true && occlusion !== null ) return;
+
 			if ( record.culling === null ) {
 
 				record.culling = new MeshletCulling( capacity, { shadow: this._shadowPass, occlusion, boundsNode, view, split: this._supportsSplitOcclusion() } );
@@ -6139,7 +6159,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 	 */
 	_getCullingCapacity( entries, capacities, occlusion, shadow, clusterBudget = 0 ) {
 
-		const capacity = { batches: 0, objects: 0, data: 0, queue: 0, clusters: 0, visibility: 0, chunks: 0, geometries: 0 };
+		const capacity = { batches: 0, objects: 0, data: 0, queue: 0, clusters: 0, visibility: 0, visibilityFits: true, chunks: 0, geometries: 0 };
 		const geometries = new Set();
 		const maxBindingSize = this._getMaxBindingSize();
 
@@ -6187,7 +6207,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 			capacity.data += source !== null ? 0 : objects;
 			capacity.queue += getQueueCapacity( objects, maxPairChunks, entries[ i ].queueBudget ) * queueCount;
 			capacity.clusters += entries[ i ].queueMeasured === false ? objects * maxPairChunks : objects * maxChunks;
-			capacity.visibility += occlusion === true ? objects * maxChunks : 0;
+			capacity.visibility += objects * maxChunks;
 
 			for ( const clusters of entries[ i ].objectClusters ) {
 
@@ -6214,7 +6234,8 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 		capacity.data = grow( capacity.data, 1024, shadow === true ? 64 : 128 );
 		capacity.queue = grow( capacity.queue, 1024, 16 );
 		capacity.clusters = grow( Math.max( Math.min( capacity.clusters, Math.max( capacity.objects * CLUSTERS_PER_OBJECT, MIN_CLUSTER_BUDGET ) ), clusterBudget ), 1024, 4 );
-		capacity.visibility = grow( capacity.visibility, 0, 4 );
+		capacity.visibilityFits = capacity.visibility <= Math.floor( maxBindingSize / 4 );
+		capacity.visibility = occlusion === true ? grow( capacity.visibility, 0, 4 ) : 0;
 		capacity.chunks = Math.max( capacity.chunks * 2, 1024 );
 
 		return capacity;
@@ -6389,7 +6410,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		if ( record === undefined ) {
 
-			record = { entries: [], lookup: new Map(), staticGroups: new Map(), view: null, culling: null, projectionId: - 1, staticInstanceCount: 0, poolVersion: - 1, clusterBudget: 0, needsResize: false, readback: null, budgetReadback: null, readbackProjections: 0, lodBias: 1, occlusionSkipped: false, occlusionProjections: 0, occlusionVisibility: null, occlusionMeasured: false, rescueGroup: [] };
+			record = { entries: [], lookup: new Map(), staticGroups: new Map(), view: null, culling: null, projectionId: - 1, staticInstanceCount: 0, poolVersion: - 1, clusterBudget: 0, needsResize: false, readback: null, budgetReadback: null, readbackProjections: 0, lodBias: 1, occlusionSkipped: false, occlusionOverflow: false, occlusionProjections: 0, occlusionVisibility: null, occlusionMeasured: false, rescueGroup: [] };
 
 			this._renderListBatches.set( renderList, record );
 			this._records.add( new WeakRef( record ) );
