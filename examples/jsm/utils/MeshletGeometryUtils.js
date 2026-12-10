@@ -73,9 +73,10 @@ const MIN_LOD_REDUCTION = 0.85;
 const SLOPPY_ERROR_SCALE = 4;
 
 // the cluster hierarchy: groups of clusters are simplified to half of their triangles with their borders locked,
-// so the clusters of different levels of neighboring groups match. a group which keeps more triangles stops there
+// so the clusters of different levels of neighboring groups match. a group which keeps more triangles stops there.
+// the locked borders of small groups block the simplification, their errors grow much faster than their triangles shrink
 
-const GROUP_SIZE = 4;
+const GROUP_SIZE = 16;
 const MAX_HIERARCHY_LEVELS = 24;
 const GROUP_SEARCH = 16;
 
@@ -258,12 +259,39 @@ export function createMeshlets( geometry, group = null, { hierarchy = false } = 
 
 	const sourceScale = MeshoptSimplifier.getScale( positions, 3 );
 
+	if ( geometry.boundingSphere === null ) geometry.computeBoundingSphere();
+	if ( geometry.boundingBox === null ) geometry.computeBoundingBox();
+
+	// the bounding sphere of a group is centered like the sphere of the geometry, so the groups of an object share
+	// the bounds of their instances, and only its radius is fitted to the triangles of the group
+
+	const boundingBox = group !== null ? new Box3().setFromArray( positions ) : geometry.boundingBox.clone();
+	const boundingSphere = geometry.boundingSphere.clone();
+
+	if ( group !== null ) {
+
+		const center = boundingSphere.center;
+
+		let radiusSq = 0;
+
+		for ( let i = 0; i < positions.length; i += 3 ) {
+
+			const dx = positions[ i ] - center.x, dy = positions[ i + 1 ] - center.y, dz = positions[ i + 2 ] - center.z;
+
+			radiusSq = Math.max( radiusSq, dx * dx + dy * dy + dz * dz );
+
+		}
+
+		boundingSphere.radius = Math.sqrt( radiusSq );
+
+	}
+
 	// the levels: arrays of clusters with the vertices of their triangles and their bounds
 
 	hierarchy = hierarchy === true && getBoundaryRatio( sourceIndices, positions ) <= OPEN_BOUNDARY_RATIO;
 
 	const lods = hierarchy === true
-		? buildBands( buildHierarchy( sourceIndices, positions, simplifierAttributes ) )
+		? buildBands( buildHierarchy( sourceIndices, positions, simplifierAttributes, boundingSphere ) )
 		: buildLevels( sourceIndices, positions, simplifierAttributes, sourceScale );
 
 	let totalChunks = 0;
@@ -336,32 +364,6 @@ export function createMeshlets( geometry, group = null, { hierarchy = false } = 
 
 	}
 
-	if ( geometry.boundingSphere === null ) geometry.computeBoundingSphere();
-	if ( geometry.boundingBox === null ) geometry.computeBoundingBox();
-
-	// the bounding sphere of a group is centered like the sphere of the geometry, so the groups of an object share
-	// the bounds of their instances, and only its radius is fitted to the triangles of the group
-
-	const boundingBox = group !== null ? new Box3().setFromArray( positions ) : geometry.boundingBox.clone();
-	const boundingSphere = geometry.boundingSphere.clone();
-
-	if ( group !== null ) {
-
-		const center = boundingSphere.center;
-
-		let radiusSq = 0;
-
-		for ( let i = 0; i < positions.length; i += 3 ) {
-
-			const dx = positions[ i ] - center.x, dy = positions[ i + 1 ] - center.y, dz = positions[ i + 2 ] - center.z;
-
-			radiusSq = Math.max( radiusSq, dx * dx + dy * dy + dz * dz );
-
-		}
-
-		boundingSphere.radius = Math.sqrt( radiusSq );
-
-	}
 
 	// per-geometry values are uniforms, so the batches of all geometries share their shaders and pipelines
 
@@ -505,11 +507,10 @@ function buildLevels( sourceIndices, positions, simplifierAttributes, sourceScal
 
 }
 
-// the fraction of the edges used by one triangle only, by position: high for open surfaces like foliage cards
+// the index of the position of each vertex: the welded vertices are split by normals and uvs, the vertices of a seam
+// share their position
 
-function getBoundaryRatio( indices, positions ) {
-
-	// the vertices of the same position, the welded vertices are split by normals and uvs
+function getPositionIds( positions ) {
 
 	const ids = new Map();
 	const position = new Uint32Array( positions.length / 3 );
@@ -531,6 +532,16 @@ function getBoundaryRatio( indices, positions ) {
 
 	}
 
+	return { position, count: ids.size };
+
+}
+
+// the fraction of the edges used by one triangle only, by position: high for open surfaces like foliage cards
+
+function getBoundaryRatio( indices, positions ) {
+
+	const { position, count } = getPositionIds( positions );
+
 	const edges = new Map();
 
 	for ( let i = 0; i < indices.length; i += 3 ) {
@@ -538,7 +549,7 @@ function getBoundaryRatio( indices, positions ) {
 		for ( let k = 0; k < 3; k ++ ) {
 
 			const a = position[ indices[ i + k ] ], b = position[ indices[ i + ( k + 1 ) % 3 ] ];
-			const key = Math.min( a, b ) * ids.size + Math.max( a, b );
+			const key = Math.min( a, b ) * count + Math.max( a, b );
 
 			edges.set( key, ( edges.get( key ) || 0 ) + 1 );
 
@@ -588,9 +599,10 @@ function mergeSpheres( spheres ) {
 }
 
 // groups of about GROUP_SIZE clusters: the clusters sharing the most vertices, and the nearest clusters for
-// disconnected parts like the leaves of plants
+// disconnected parts like the leaves of plants. the vertices are shared by position, so the groups cross the seams
+// of the attributes, which would be locked as their borders at every level otherwise
 
-function groupClusters( clusters ) {
+function groupClusters( clusters, positionIds ) {
 
 	const count = clusters.length;
 	const centers = clusters.map( ( cluster ) => cluster.sphere );
@@ -605,7 +617,7 @@ function groupClusters( clusters ) {
 
 		for ( let i = 0; i < triangles.length; i ++ ) {
 
-			const v = triangles[ i ];
+			const v = positionIds[ triangles[ i ] ];
 			let list = vertexClusters.get( v );
 
 			if ( list === undefined ) vertexClusters.set( v, list = [] );
@@ -763,10 +775,16 @@ function groupClusters( clusters ) {
 // clusters store them as their own: the parents are drawn instead of the clusters of the group once their error is small
 // enough on the screen. the errors grow and the spheres contain the spheres of the children, so the choice is consistent
 
-function buildHierarchy( sourceIndices, positions, simplifierAttributes ) {
+function buildHierarchy( sourceIndices, positions, simplifierAttributes, boundingSphere ) {
 
 	const vertexCount = positions.length / 3;
 	const all = [];
+
+	// the culling of the objects selects the bands by the distances of a sphere with twice the radius of the geometry,
+	// the largest sphere of a group. the merged spheres of large groups can exceed it
+
+	const { center, radius } = boundingSphere;
+	const largestSphere = [ center.x, center.y, center.z, radius * 2 ];
 
 	let current = buildClusters( sourceIndices, positions );
 
@@ -780,13 +798,17 @@ function buildHierarchy( sourceIndices, positions, simplifierAttributes ) {
 
 	}
 
-	const groupOf = new Int32Array( vertexCount );
-	const locked = new Uint8Array( vertexCount );
+	// the borders of the groups are found by position, so the vertices of a seam crossing a border are locked on both sides
+
+	const { position, count: positionCount } = getPositionIds( positions );
+
+	const groupOf = new Int32Array( positionCount );
+	const locked = new Uint8Array( positionCount );
 	const local = new Int32Array( vertexCount ).fill( - 1 );
 
 	for ( let level = 0; level < MAX_HIERARCHY_LEVELS && current.length > 1; level ++ ) {
 
-		const groups = groupClusters( current );
+		const groups = groupClusters( current, position );
 
 		// the vertices shared by several groups are locked
 
@@ -801,7 +823,7 @@ function buildHierarchy( sourceIndices, positions, simplifierAttributes ) {
 
 				for ( let i = 0; i < triangles.length; i ++ ) {
 
-					const v = triangles[ i ];
+					const v = position[ triangles[ i ] ];
 
 					if ( groupOf[ v ] === - 1 ) groupOf[ v ] = g;
 					else if ( groupOf[ v ] !== g ) locked[ v ] = 1;
@@ -858,7 +880,7 @@ function buildHierarchy( sourceIndices, positions, simplifierAttributes ) {
 
 				localPositions.set( positions.subarray( v * 3, v * 3 + 3 ), i * 3 );
 				localAttributes.set( simplifierAttributes.subarray( v * 5, v * 5 + 5 ), i * 5 );
-				localLocked[ i ] = locked[ v ];
+				localLocked[ i ] = locked[ position[ v ] ];
 				local[ v ] = - 1;
 
 			}
@@ -879,8 +901,10 @@ function buildHierarchy( sourceIndices, positions, simplifierAttributes ) {
 
 			simplifiedGroups ++;
 
-			const sphere = mergeSpheres( children.map( ( cluster ) => cluster.sphere ) );
-			const error = Math.max( simplifyError, ...children.map( ( cluster ) => cluster.error ) );
+			let sphere = mergeSpheres( children.map( ( cluster ) => cluster.sphere ) );
+
+			if ( Math.hypot( sphere[ 0 ] - center.x, sphere[ 1 ] - center.y, sphere[ 2 ] - center.z ) + sphere[ 3 ] > largestSphere[ 3 ] ) sphere = largestSphere;
+			const error = simplifyError + Math.max( ...children.map( ( cluster ) => cluster.error ) );
 
 			for ( const cluster of children ) {
 
