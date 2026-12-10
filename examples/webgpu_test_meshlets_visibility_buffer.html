@@ -375,6 +375,8 @@
 
 				}
 
+				mesh.computeBoundingBox();
+
 				scene.add( mesh );
 
 				updateCamera();
@@ -425,6 +427,12 @@
 			}
 
 			function onCameraChange() {
+
+				// the near plane follows the distance to the objects: the depth buffer doesn't separate the surfaces of distant
+				// objects with a close near plane
+
+				camera.near = Math.max( 0.01, mesh.boundingBox.distanceToPoint( camera.position ) * 0.5 );
+				camera.updateProjectionMatrix();
 
 				options.Camera = [ ...camera.position.toArray(), ...controls.target.toArray() ].map( ( value ) => Math.round( value * 1e4 ) / 1e4 );
 
