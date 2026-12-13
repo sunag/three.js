@@ -8602,7 +8602,7 @@ class Pipelines extends DataMap {
 
 		const data = this.get( renderObject );
 
-		return data.pipeline === undefined || this.backend.needsRenderUpdate( renderObject );
+		return this.backend.needsRenderUpdate( renderObject ) || data.pipeline === undefined;
 
 	}
 
@@ -15593,6 +15593,8 @@ class NodeBuilder {
 
 		shaderNode.layout = layout;
 
+		if ( this.currentFunctionNode !== null ) this.getDataFromNode( this.currentFunctionNode ).pure = flowData.pure;
+
 		flowData.parameters = parameters;
 
 		return flowData;
@@ -15941,6 +15943,10 @@ class NodeBuilder {
 		}
 
 		flow.vars = this.getVars( this.shaderStage );
+
+		// whether a function call only computes its value, the data of its nodes is in the cache of this flow
+
+		flow.pure = node.isShaderCallNodeInternal === true && node.isPure( this );
 
 		this.flow = previousFlow;
 		this.vars = previousVars;

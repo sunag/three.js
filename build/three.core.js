@@ -12037,6 +12037,9 @@ const _childaddedEvent = { type: 'childadded', child: null };
  */
 const _childremovedEvent = { type: 'childremoved', child: null };
 
+let _defaultMatrixAutoUpdate = true;
+let _defaultMatrixWorldAutoUpdate = true;
+
 /**
  * This is the base class for most objects in three.js and provides a set of
  * properties and methods for manipulating objects in 3D space.
@@ -12227,24 +12230,20 @@ class Object3D extends EventDispatcher {
 		 * rotation and scale every frame. If set to `false`, the app is responsible for recomputing
 		 * the local matrix by calling `updateMatrix()`.
 		 *
-		 * The default values for all 3D objects is defined by `Object3D.DEFAULT_MATRIX_AUTO_UPDATE`.
-		 *
 		 * @type {boolean}
 		 * @default true
 		 */
-		this.matrixAutoUpdate = Object3D.DEFAULT_MATRIX_AUTO_UPDATE;
+		this.matrixAutoUpdate = _defaultMatrixAutoUpdate;
 
 		/**
 		 * When set to `true`, the engine automatically computes the world matrix from the current local
 		 * matrix and the object's transformation hierarchy. If set to `false`, the app is responsible for
 		 * recomputing the world matrix by directly updating the `matrixWorld` property.
 		 *
-		 * The default values for all 3D objects is defined by `Object3D.DEFAULT_MATRIX_WORLD_AUTO_UPDATE`.
-		 *
 		 * @type {boolean}
 		 * @default true
 		 */
-		this.matrixWorldAutoUpdate = Object3D.DEFAULT_MATRIX_WORLD_AUTO_UPDATE; // checked by the renderer
+		this.matrixWorldAutoUpdate = _defaultMatrixWorldAutoUpdate; // checked by the renderer
 
 		/**
 		 * When set to `true`, it calculates the world matrix in that frame and resets this property
@@ -13682,6 +13681,56 @@ class Object3D extends EventDispatcher {
 
 	}
 
+	/**
+	 * The default setting for {@link Object3D#matrixAutoUpdate} for
+	 * newly created 3D objects.
+	 *
+	 * @static
+	 * @type {boolean}
+	 * @default true
+	 * @deprecated since r188. Set {@link Object3D#matrixAutoUpdate} per object instead.
+	 */
+	static get DEFAULT_MATRIX_AUTO_UPDATE() {
+
+		warnOnce( 'Object3D: "DEFAULT_MATRIX_AUTO_UPDATE" has been deprecated. Set "matrixAutoUpdate" per object instead.' ); // @deprecated r188
+
+		return _defaultMatrixAutoUpdate;
+
+	}
+
+	static set DEFAULT_MATRIX_AUTO_UPDATE( value ) {
+
+		warnOnce( 'Object3D: "DEFAULT_MATRIX_AUTO_UPDATE" has been deprecated. Set "matrixAutoUpdate" per object instead.' ); // @deprecated r188
+
+		_defaultMatrixAutoUpdate = value;
+
+	}
+
+	/**
+	 * The default setting for {@link Object3D#matrixWorldAutoUpdate} for
+	 * newly created 3D objects.
+	 *
+	 * @static
+	 * @type {boolean}
+	 * @default true
+	 * @deprecated since r188. Set {@link Object3D#matrixWorldAutoUpdate} per object instead.
+	 */
+	static get DEFAULT_MATRIX_WORLD_AUTO_UPDATE() {
+
+		warnOnce( 'Object3D: "DEFAULT_MATRIX_WORLD_AUTO_UPDATE" has been deprecated. Set "matrixWorldAutoUpdate" per object instead.' ); // @deprecated r188
+
+		return _defaultMatrixWorldAutoUpdate;
+
+	}
+
+	static set DEFAULT_MATRIX_WORLD_AUTO_UPDATE( value ) {
+
+		warnOnce( 'Object3D: "DEFAULT_MATRIX_WORLD_AUTO_UPDATE" has been deprecated. Set "matrixWorldAutoUpdate" per object instead.' ); // @deprecated r188
+
+		_defaultMatrixWorldAutoUpdate = value;
+
+	}
+
 }
 
 /**
@@ -13693,26 +13742,6 @@ class Object3D extends EventDispatcher {
  * @default (0,1,0)
  */
 Object3D.DEFAULT_UP = /*@__PURE__*/ new Vector3( 0, 1, 0 );
-
-/**
- * The default setting for {@link Object3D#matrixAutoUpdate} for
- * newly created 3D objects.
- *
- * @static
- * @type {boolean}
- * @default true
- */
-Object3D.DEFAULT_MATRIX_AUTO_UPDATE = true;
-
-/**
- * The default setting for {@link Object3D#matrixWorldAutoUpdate} for
- * newly created 3D objects.
- *
- * @static
- * @type {boolean}
- * @default true
- */
-Object3D.DEFAULT_MATRIX_WORLD_AUTO_UPDATE = true;
 
 /**
  * This is almost identical to an {@link Object3D}. Its purpose is to
@@ -22669,6 +22698,16 @@ class LOD extends Object3D {
 		 */
 		this._currentLevel = 0;
 
+		/**
+		 * The progress of the crossfade from the current level to the next one,
+		 * `0` when the current level is drawn alone.
+		 *
+		 * @private
+		 * @type {number}
+		 * @default 0
+		 */
+		this._transitionProgress = 0;
+
 		this.type = 'LOD';
 
 		Object.defineProperties( this, {
@@ -22694,6 +22733,17 @@ class LOD extends Object3D {
 		 */
 		this.autoUpdate = true;
 
+		/**
+		 * Whether adjacent levels crossfade instead of switching at once. The `hysteresis` of a level
+		 * becomes the band before its distance over which it fades in while the previous level fades out:
+		 * both levels are visible in the band, their materials blend them with {@link lodTransition} or
+		 * {@link lodDither}.
+		 *
+		 * @type {boolean}
+		 * @default false
+		 */
+		this.transition = false;
+
 	}
 
 	copy( source ) {
@@ -22711,6 +22761,7 @@ class LOD extends Object3D {
 		}
 
 		this.autoUpdate = source.autoUpdate;
+		this.transition = source.transition;
 
 		return this;
 
@@ -22723,6 +22774,7 @@ class LOD extends Object3D {
 	 * @param {Object3D} object - The 3D object to display at this level.
 	 * @param {number} [distance=0] - The distance at which to display this level of detail.
 	 * @param {number} [hysteresis=0] - Threshold used to avoid flickering at LOD boundaries, as a fraction of distance.
+	 * With {@link LOD#transition}, the band before the distance over which this level crossfades with the previous one.
 	 * @return {LOD} A reference to this instance.
 	 */
 	addLevel( object, distance = 0, hysteresis = 0 ) {
@@ -22791,6 +22843,18 @@ class LOD extends Object3D {
 	}
 
 	/**
+	 * Returns the progress of the crossfade from the current level to the next one, from `0`
+	 * to `1`. `0` when the current level is drawn alone, see {@link LOD#transition}.
+	 *
+	 * @return {number} The progress of the transition.
+	 */
+	getTransitionProgress() {
+
+		return this._transitionProgress;
+
+	}
+
+	/**
 	 * Returns a reference to the 3D object of the level that is active at the
 	 * given distance, i.e. the last level whose distance (reduced by `distance * hysteresis`
 	 * if its object is visible) is less than or equal to the given distance, or the
@@ -22811,7 +22875,7 @@ class LOD extends Object3D {
 
 				let levelDistance = levels[ i ].distance;
 
-				if ( levels[ i ].object.visible ) {
+				if ( levels[ i ].object.visible && this.transition === false ) {
 
 					levelDistance -= levelDistance * levels[ i ].hysteresis;
 
@@ -22880,7 +22944,7 @@ class LOD extends Object3D {
 
 				let levelDistance = levels[ i ].distance;
 
-				if ( levels[ i ].object.visible ) {
+				if ( levels[ i ].object.visible && this.transition === false ) {
 
 					levelDistance -= levelDistance * levels[ i ].hysteresis;
 
@@ -22900,6 +22964,26 @@ class LOD extends Object3D {
 			}
 
 			this._currentLevel = i - 1;
+			this._transitionProgress = 0;
+
+			// with transitions, the next level fades in over its hysteresis band, before its distance
+
+			if ( this.transition === true && i < l && levels[ i ].hysteresis > 0 ) {
+
+				const end = levels[ i ].distance;
+				const start = end * ( 1 - Math.min( levels[ i ].hysteresis, 1 ) );
+
+				if ( distance > start ) {
+
+					levels[ i ].object.visible = true;
+
+					this._transitionProgress = ( distance - start ) / ( end - start );
+
+					i ++;
+
+				}
+
+			}
 
 			for ( ; i < l; i ++ ) {
 
@@ -22916,6 +23000,7 @@ class LOD extends Object3D {
 		const data = super.toJSON( meta );
 
 		data.object.autoUpdate = this.autoUpdate;
+		data.object.transition = this.transition;
 
 		data.object.levels = [];
 
@@ -50922,6 +51007,7 @@ class ObjectLoader extends Loader {
 		if ( data.type === 'LOD' ) {
 
 			if ( data.autoUpdate !== undefined ) object.autoUpdate = data.autoUpdate;
+			if ( data.transition !== undefined ) object.transition = data.transition;
 
 			const levels = data.levels;
 
