@@ -1,22 +1,6 @@
 import { add, float, Fn, If, luminance, max, struct, vec2, vec4, projectionDepth } from 'three/tsl';
 
 /**
- * Clamps the given color to the finite range of the half float history
- * so NaN, negative and infinite values can't enter it.
- *
- * @tsl
- * @private
- * @function
- * @param {Node<vec4>} color - The color to clamp.
- * @return {Node<vec4>} The clamped color.
- */
-export const safeClamp = Fn( ( [ color ] ) => {
-
-	return color.clamp( 0, 65504 );
-
-} );
-
-/**
  * Optimized version of AABB clipping.
  *
  * Reference: {@link https://github.com/playdeadgames/temporal}
@@ -126,38 +110,8 @@ export const sampleCurrentDepth = Fn( ( [ depthNode, positionTexel, cameraNearFa
 
 } );
 
-/**
- * Computes a sequence of Halton(2, 3) jitter offsets in the range [0, 1].
- *
- * @private
- * @function
- * @param {number} length - The number of offsets.
- * @return {Array<Array<number>>} The jitter offsets.
- */
-export function computeHaltonOffsets( length ) {
-
-	return Array.from( { length }, ( _, index ) => [ halton( index + 1, 2 ), halton( index + 1, 3 ) ] );
-
-}
-
 const currentDepthStruct = struct( {
 	closestDepth: 'float',
 	closestPositionTexel: 'vec2',
 	farthestDepth: 'float'
 } );
-
-function halton( index, base ) {
-
-	let fraction = 1;
-	let result = 0;
-	while ( index > 0 ) {
-
-		fraction /= base;
-		result += fraction * ( index % base );
-		index = Math.floor( index / base );
-
-	}
-
-	return result;
-
-}
