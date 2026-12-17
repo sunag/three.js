@@ -53,6 +53,7 @@
 				attribute, frontFacing, normalWorld, context
 			} from 'three/tsl';
 
+			import WebGPU from 'three/addons/capabilities/WebGPU.js';
 			import { traa } from 'three/addons/tsl/display/TRAANode.js';
 			import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 			import { ssr } from 'three/addons/tsl/display/SSRNode.js';
@@ -130,6 +131,16 @@
 			const timer = new THREE.Timer();
 			let frame = 0;
 			let bobPhase = 0;
+
+			// TODO: Fix example with WebGL backend
+
+			if ( WebGPU.isAvailable() === false ) {
+
+				document.body.appendChild( WebGPU.getErrorMessage() );
+
+				throw new Error( 'No WebGPU support' );
+
+			}
 
 			init();
 
