@@ -1,0 +1,564 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<title>three.js webgpu - test - meshlets static remove</title>
+		<meta charset="utf-8">
+		<style>
+			body { margin: 0; background: #000; color: #fff; font: 12px monospace; }
+			#result { position: absolute; top: 0; left: 520px; margin: 4px; }
+		</style>
+	</head>
+	<body>
+		<pre id="result"></pre>
+
+		<script type="importmap">
+			{
+				"imports": {
+					"three": "../src/Three.WebGPU.js",
+					"three/webgpu": "../src/Three.WebGPU.js",
+					"three/tsl": "../src/Three.TSL.js",
+					"three/addons/": "./jsm/"
+				}
+			}
+		</script>
+
+		<script type="module">
+
+			// ?instanced=1  ?pipeline=meshlet|vb  ?dispose=1  ?shadow=1
+			//
+			// A static bundle group of 256 spheres in a grid, one per cell, drawn by the GPU-driven pipeline. Objects are removed
+			// from the group and added to it: a removal should upload the data of the slots of the removed object only, not
+			// of the objects after it, and an added object takes the free slots. Removing most of the objects moves the others
+			// to the first slots again. ?instanced=1 makes each object an instanced mesh of 4 spheres.
+			//
+			// ?dispose=1: two removed objects are disposed, a torus knot sharing the material of the spheres and a box with
+			// its own material. Their geometries must leave the geometry pool of the pipeline, also after other objects are
+			// added and the pipeline is switched.
+			//
+			// ?shadow=1: the objects cast the shadow of a directional light, the shadow pass draws the group too.
+			//
+			// ?mixcast=1 ( with ?shadow=1 ): only the objects of the even cells cast shadows, so the shadow pass captures other
+			// objects than the view. The shadows fall on a plane behind the grid, the picture after each check is compared with
+			// the picture of a fresh group of the same objects drawn by a new pipeline.
+			//
+			// ?manual=1 ( with ?shadow=1 ): the shadow map is rendered again only before the checks, it misses the changes.
+			// ?dynamic=1: the objects are in a group instead of a static bundle group.
+			//
+			// ?h3=1: the camera doesn't see the objects, only their shadows. Two lights: the shadow of the first one is rendered
+			// on demand only, together with the change which gives a slot back to the object it had before two other changes.
+			//
+			// ?deform=1: the material of the spheres gets a position node after the start, the pictures are compared with fresh groups.
+			//
+			// The result counts the bytes uploaded to the storage buffers by each change, and the drawn cells of the grid.
+
+			import * as THREE from 'three/webgpu';
+			import { positionLocal, vec3 } from 'three/tsl';
+
+			import { MeshletDrawingPipeline } from 'three/addons/pipelines/MeshletDrawingPipeline.js';
+			import { VisibilityBufferDrawingPipeline } from 'three/addons/pipelines/VisibilityBufferDrawingPipeline.js';
+
+			const params = new URLSearchParams( location.search );
+			const INSTANCED = params.get( 'instanced' ) === '1';
+			const DISPOSE = params.get( 'dispose' ) === '1';
+			const H3 = params.get( 'h3' ) === '1';
+			const SHADOW = params.get( 'shadow' ) === '1' || H3 === true;
+			const MIXCAST = params.get( 'mixcast' ) === '1';
+			const MANUAL = params.get( 'manual' ) === '1';
+			const DYNAMIC = params.get( 'dynamic' ) === '1';
+			const DEFORM = params.get( 'deform' ) === '1';
+			const PICTURES = MIXCAST === true || MANUAL === true || H3 === true || DEFORM === true; // the pictures are compared with fresh groups
+			const createPipeline = ( name ) => name === 'vb' ? new VisibilityBufferDrawingPipeline() : new MeshletDrawingPipeline();
+
+			const SIDE = 16, CELL = 32, SIZE = SIDE * CELL;
+
+			const renderer = new THREE.WebGPURenderer( { antialias: false } );
+			renderer.setPixelRatio( 1 );
+			renderer.setSize( SIZE, SIZE );
+			document.body.appendChild( renderer.domElement );
+
+			await renderer.init();
+
+			const pipelineName = params.get( 'pipeline' ) || 'meshlet';
+			const pipeline = createPipeline( pipelineName );
+			renderer.drawingPipeline = pipeline;
+
+			// the bytes uploaded to the storage buffers. the uniform buffers are not counted: the passes measuring the occlusion
+			// culling again every 30 frames write the uniforms of more compute passes, in frames which can fall into a change
+
+			let bytes = 0;
+
+			const queue = renderer.backend.device.queue;
+			const writeBuffer = queue.writeBuffer;
+
+			queue.writeBuffer = function ( buffer, bufferOffset, data, dataOffset = 0, size ) {
+
+				if ( ( buffer.usage & GPUBufferUsage.UNIFORM ) !== 0 ) return writeBuffer.apply( this, arguments );
+
+				const elementSize = ArrayBuffer.isView( data ) && data.BYTES_PER_ELEMENT !== undefined ? data.BYTES_PER_ELEMENT : 1;
+				const length = ArrayBuffer.isView( data ) && data.BYTES_PER_ELEMENT !== undefined ? data.length : data.byteLength;
+
+				bytes += ( size !== undefined ? size : length - dataOffset ) * elementSize;
+
+				return writeBuffer.apply( this, arguments );
+
+			};
+
+			//
+
+			// the GPU-driven pipeline draws for perspective cameras: the grid fills the view
+
+			const camera = new THREE.PerspectiveCamera( 40, 1, 1, 100 );
+			camera.position.z = SIDE / 2 / Math.tan( THREE.MathUtils.degToRad( 20 ) );
+
+			renderer.shadowMap.enabled = SHADOW;
+
+			const planeGeometry = new THREE.PlaneGeometry( SIDE * 2, SIDE * 2 );
+			const blue = new THREE.MeshLambertNodeMaterial( { color: 0x0000ff } );
+
+			// the scene: the group of the objects, the lights and the plane receiving the shadows
+
+			const createWorld = () => {
+
+				const scene = new THREE.Scene();
+				const group = DYNAMIC === true ? new THREE.Group() : new THREE.BundleGroup();
+
+				if ( DYNAMIC === false ) group.static = true;
+
+				scene.add( group );
+
+				const lights = [];
+
+				for ( let i = 0; SHADOW === true && i < ( H3 === true ? 2 : 1 ); i ++ ) {
+
+					const light = new THREE.DirectionalLight( 0xffffff, H3 === true ? 1.5 : 3 );
+					light.position.set( 2 - i * 4, 3, 10 );
+					light.castShadow = true;
+					light.shadow.camera.left = light.shadow.camera.bottom = - SIDE;
+					light.shadow.camera.right = light.shadow.camera.top = SIDE;
+					if ( H3 === true ) light.shadow.camera.layers.enable( 1 );
+					scene.add( light );
+					lights.push( light );
+
+				}
+
+				if ( PICTURES === true ) {
+
+					const plane = new THREE.Mesh( planeGeometry, blue );
+					plane.position.z = - 1.5;
+					plane.receiveShadow = true;
+					scene.add( plane );
+
+				}
+
+				return { scene, group, lights };
+
+			};
+
+			const { scene, group, lights } = createWorld();
+
+			const sphere = new THREE.SphereGeometry( 0.4, 32, 16 );
+			const red = SHADOW === true ? new THREE.MeshLambertNodeMaterial( { color: 0xff0000 } ) : new THREE.MeshBasicNodeMaterial( { color: 0xff0000 } );
+
+			const matrix = new THREE.Matrix4();
+
+			// the object of a cell: a sphere, or 4 smaller spheres
+
+			const createObject = ( cell, geometry = sphere, material = red ) => {
+
+				let object;
+
+				if ( INSTANCED === true ) {
+
+					object = new THREE.InstancedMesh( geometry, material, 4 );
+
+					for ( let i = 0; i < 4; i ++ ) object.setMatrixAt( i, matrix.makeTranslation( ( i % 2 - 0.5 ) * 0.5, ( Math.floor( i / 2 ) - 0.5 ) * 0.5, 0 ).scale( new THREE.Vector3( 0.5, 0.5, 0.5 ) ) );
+
+				} else {
+
+					object = new THREE.Mesh( geometry, material );
+
+				}
+
+				object.position.set( cell % SIDE - SIDE / 2 + 0.5, SIDE / 2 - 0.5 - Math.floor( cell / SIDE ), 0 );
+				object.userData.cell = cell;
+
+				// seen by the shadow cameras only
+				if ( H3 === true ) object.layers.set( 1 );
+
+				object.castShadow = SHADOW === true && ( MIXCAST === false || cell % 2 === 0 );
+				object.receiveShadow = SHADOW;
+				object.updateMatrixWorld();
+
+				return object;
+
+			};
+
+			const objects = [];
+
+			for ( let cell = 0; cell < SIDE * SIDE; cell ++ ) {
+
+				const object = createObject( cell );
+				objects.push( object );
+				group.add( object );
+
+			}
+
+			// the frames: the bytes uploaded by each one
+
+			const nextFrame = () => new Promise( ( resolve ) => requestAnimationFrame( resolve ) );
+
+			const renderFrames = async ( count ) => {
+
+				const uploads = [];
+
+				for ( let i = 0; i < count; i ++ ) {
+
+					bytes = 0;
+					renderer.render( scene, camera );
+					uploads.push( bytes );
+
+					await nextFrame();
+
+				}
+
+				return uploads;
+
+			};
+
+			let quiet = 0;
+
+			const change = async ( action ) => {
+
+				action();
+				group.needsUpdate = true;
+
+				const uploads = await renderFrames( 3 );
+
+				return uploads.reduce( ( sum, value ) => sum + value, 0 ) - 3 * quiet;
+
+			};
+
+			// the drawn cells: the cells with pixels of the objects
+
+			const lines = [];
+			let pass = true;
+
+			// the pixels of a scene, the canvas is read in the frame it is drawn
+
+			const snapshot = async ( target ) => {
+
+				const canvas = document.createElement( 'canvas' );
+				canvas.width = SIZE;
+				canvas.height = SIZE;
+				const context = canvas.getContext( '2d' );
+
+				await new Promise( ( resolve ) => requestAnimationFrame( () => {
+
+					renderer.render( target, camera );
+					context.drawImage( renderer.domElement, 0, 0 );
+					resolve();
+
+				} ) );
+
+				return context.getImageData( 0, 0, SIZE, SIZE ).data;
+
+			};
+
+			// the picture of a fresh group of the same objects, drawn by a new pipeline
+
+			const reference = async () => {
+
+				const world = createWorld();
+
+				for ( const object of group.children ) world.group.add( createObject( object.userData.cell, object.geometry, object.material ) );
+
+				const fresh = createPipeline( pipelineName );
+
+				renderer.drawingPipeline = fresh;
+
+				for ( let i = 0; i < 30; i ++ ) {
+
+					renderer.render( world.scene, camera );
+					await nextFrame();
+
+				}
+
+				const data = await snapshot( world.scene );
+
+				renderer.drawingPipeline = pipeline;
+				fresh.dispose();
+
+				return data;
+
+			};
+
+			const check = async ( label ) => {
+
+				if ( MANUAL === true ) for ( const light of lights ) light.shadow.needsUpdate = true;
+
+				const data = await snapshot( scene );
+				const drawn = new Uint32Array( SIDE * SIDE );
+
+				for ( let y = 0; y < SIZE; y ++ ) {
+
+					for ( let x = 0; x < SIZE; x ++ ) {
+
+						const i = ( y * SIZE + x ) * 4;
+
+						if ( PICTURES === true ? data[ i ] > 48 : data[ i ] + data[ i + 1 ] + data[ i + 2 ] > 96 ) drawn[ Math.floor( y / CELL ) * SIDE + Math.floor( x / CELL ) ] ++;
+
+					}
+
+				}
+
+				const expected = new Set( H3 === true ? [] : group.children.map( ( object ) => object.userData.cell ) );
+				let missing = 0, extra = 0;
+
+				for ( let cell = 0; cell < SIDE * SIDE; cell ++ ) {
+
+					const visible = drawn[ cell ] > 10;
+
+					if ( visible === true && expected.has( cell ) === false ) extra ++;
+					if ( visible === false && expected.has( cell ) === true ) missing ++;
+
+				}
+
+				const ok = missing === 0 && extra === 0;
+
+				if ( ok === false ) pass = false;
+
+				lines.push( `${ label }: ${ expected.size } objects, missing ${ missing }, extra ${ extra }, draw calls ${ renderer.info.render.drawCalls }${ ok ? '' : ' FAIL' }` );
+
+				if ( PICTURES === false ) return;
+
+				// the pixels which differ from the fresh group, the shadows included
+
+				const fresh = await reference();
+				let differ = 0;
+
+				for ( let i = 0; i < data.length; i += 4 ) {
+
+					if ( Math.abs( data[ i ] - fresh[ i ] ) + Math.abs( data[ i + 1 ] - fresh[ i + 1 ] ) + Math.abs( data[ i + 2 ] - fresh[ i + 2 ] ) > 24 ) differ ++;
+
+				}
+
+				if ( differ > 16 ) pass = false;
+
+				lines.push( `${ label }: ${ differ } pixels differ from a fresh group${ differ > 16 ? ' FAIL' : '' }` );
+
+			};
+
+			const remove = ( object ) => {
+
+				group.remove( object );
+				objects.splice( objects.indexOf( object ), 1 );
+
+			};
+
+			const add = ( object ) => {
+
+				group.add( object );
+				objects.push( object );
+
+			};
+
+			const free = ( first, count ) => {
+
+				const cells = new Set( group.children.map( ( object ) => object.userData.cell ) );
+				const list = [];
+
+				for ( let cell = first; cell < SIDE * SIDE && list.length < count; cell ++ ) if ( cells.has( cell ) === false ) list.push( cell );
+
+				return list;
+
+			};
+
+			try {
+
+				// the geometries are processed over the first frames
+
+				let knot = null, box = null;
+
+				if ( DISPOSE === true ) {
+
+					remove( objects[ 40 ] );
+					remove( objects[ 20 ] );
+
+					knot = createObject( 20, new THREE.TorusKnotGeometry( 0.25, 0.08, 512, 64 ), red );
+					box = createObject( 40, new THREE.BoxGeometry( 0.6, 0.6, 0.6, 24, 24, 24 ), new THREE.MeshBasicNodeMaterial( { color: 0xff00ff } ) );
+
+					add( knot );
+					add( box );
+
+				}
+
+				await renderFrames( 60 );
+
+				const settle = await renderFrames( 9 );
+				quiet = settle.sort( ( a, b ) => a - b )[ 4 ];
+
+				lines.push( `pipeline ${ pipelineName }, ${ INSTANCED ? 'instanced meshes of 4 instances' : 'meshes' }, quiet frame ${ quiet } bytes` );
+				await check( 'start' );
+
+				if ( MANUAL === true ) for ( const light of lights ) light.shadow.autoUpdate = false;
+
+				if ( DEFORM === true ) {
+
+					// the material of the spheres gets a position node: the instance data of the shared slots gets another stride.
+					// then a removal and an addition with the deformed material
+
+					red.positionNode = positionLocal.add( vec3( 0, 0.15, 0 ) );
+					red.needsUpdate = true;
+
+					await renderFrames( 30 );
+					await check( 'moved up by a position node' );
+
+					await change( () => remove( objects[ 8 ] ) );
+					await change( () => add( createObject( 8 ) ) );
+					await check( 'removed and added the 9th object' );
+
+				} else if ( H3 === true ) {
+
+					// a slot goes from the object a to b and back to a, the shadow of the first light misses the changes in
+					// between. b is offset in the cell
+
+					lights[ 0 ].shadow.autoUpdate = false;
+
+					const a = objects[ 30 ];
+
+					await change( () => remove( a ) );
+
+					const b = createObject( a.userData.cell );
+					b.position.x += 0.3;
+					b.updateMatrixWorld();
+
+					await change( () => add( b ) );
+					await change( () => remove( b ) );
+
+					lights[ 0 ].shadow.needsUpdate = true;
+
+					await change( () => add( a ) );
+					await check( 'a, removed, b, removed, a again' );
+
+				} else if ( DISPOSE === false ) {
+
+					// the last object is removed and added again first, so the next removals don't include the first changes of
+					// the pipeline. then a removal near the start of the slots, one at the end, an addition in the free slots
+
+					await change( () => remove( objects[ objects.length - 1 ] ) );
+					await change( () => add( createObject( SIDE * SIDE - 1 ) ) );
+					await check( 'removed and added the last object' );
+
+					const removeFirst = await change( () => remove( objects[ 8 ] ) );
+					await check( 'removed the 9th object' );
+
+					const removeLast = await change( () => remove( objects[ objects.length - 1 ] ) );
+					await check( 'removed the last object' );
+
+					const addOne = await change( () => add( createObject( 8 ) ) );
+					await check( 'added one object' );
+
+					lines.push( `bytes uploaded in 3 frames, without the quiet frames: removal of the 9th object ${ removeFirst }, of the last ${ removeLast }, addition of one ${ addOne }` );
+
+					// both removals change the slots of the removed object only. the objects of a group which is not static are
+					// written in their order in each frame
+
+					if ( DYNAMIC === false && removeFirst > removeLast ) {
+
+						pass = false;
+						lines.push( `FAIL: the removal of the 9th object uploaded ${ removeFirst } bytes, more than the ${ removeLast } bytes of the removal of the last object` );
+
+					}
+
+					// most objects removed: the others are moved to the first slots
+
+					const removeMost = await change( () => {
+
+						for ( const object of objects.filter( ( object, i ) => i % 4 !== 0 ) ) remove( object );
+
+					} );
+
+					await renderFrames( 3 );
+					await check( 'removed 3 of 4 objects' );
+
+					const addMany = await change( () => {
+
+						for ( const cell of free( 0, 100 ) ) add( createObject( cell ) );
+
+					} );
+
+					await renderFrames( 3 );
+					await check( 'added 100 objects' );
+
+					lines.push( `bytes: removal of 3 of 4 objects ${ removeMost }, addition of 100 ${ addMany }` );
+
+				} else {
+
+					const pool = () => pipeline._geometryPool; // the geometries kept on the GPU by the pipeline
+					const geometries = () => pool().geometries.size;
+					const version = pool().version;
+
+					lines.push( `geometry pool: ${ geometries() } geometries` );
+
+					// the knot shares the material of the spheres, the box has its own one
+
+					await change( () => {
+
+						remove( knot );
+						remove( box );
+
+					} );
+
+					knot.geometry.dispose();
+					box.geometry.dispose();
+					box.material.dispose();
+
+					await renderFrames( 10 );
+					await check( 'removed and disposed the knot and the box' );
+
+					for ( const cell of free( 0, 20 ) ) add( createObject( cell ) );
+					group.needsUpdate = true;
+
+					await renderFrames( 10 );
+					await check( 'added 20 objects' );
+
+					const disposed = geometries();
+					lines.push( `geometry pool: ${ disposed } geometries, compacted ${ pool().version !== version }` );
+
+					renderer.drawingPipeline = createPipeline( pipelineName === 'vb' ? 'meshlet' : 'vb' );
+					await renderFrames( 30 );
+					await check( 'switched the pipeline' );
+
+					renderer.drawingPipeline = pipeline;
+					await renderFrames( 30 );
+					await check( 'switched back' );
+
+					lines.push( `geometry pool: ${ geometries() } geometries` );
+
+					// the plane receiving the shadows is in the pool too
+
+					const kept = PICTURES === true ? 2 : 1;
+
+					if ( disposed !== kept || geometries() !== kept ) {
+
+						pass = false;
+						lines.push( 'FAIL: the disposed geometries are still in the geometry pool' );
+
+					}
+
+				}
+
+			} catch ( error ) {
+
+				pass = false;
+				lines.push( 'FAIL: ' + error.message );
+
+			}
+
+			lines.push( pass ? 'PASS' : 'FAIL', 'done' );
+
+			document.getElementById( 'result' ).textContent = lines.join( '\n' );
+
+		</script>
+	</body>
+</html>

@@ -1,0 +1,3383 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<title>three.js webgpu - meshlets impostors procthreetree</title>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
+		<meta property="og:title" content="three.js webgpu - meshlets impostors procthreetree">
+		<meta property="og:type" content="website">
+		<meta property="og:url" content="https://threejs.org/examples/webgpu_meshlets_impostors_procthreetree.html">
+		<meta property="og:image" content="https://threejs.org/examples/screenshots/webgpu_meshlets_impostors_procthreetree.jpg">
+		<link rel="icon" href="data:,">
+		<link type="text/css" rel="stylesheet" href="example.css">
+	</head>
+	<body>
+		<div id="info">
+			<a href="https://threejs.org/" target="_blank" rel="noopener" class="logo-link"></a>
+			<div class="title-wrapper">
+				<a href="https://threejs.org/" target="_blank" rel="noopener">three.js</a><span>Meshlets Impostors ProcThreeTree</span>
+			</div>
+			<small>
+				A dense boreal forest of <a href="https://github.com/SamG-Coder/ProcThreeTree" target="_blank" rel="noopener">ProcThreeTree</a> on 16 km of hills: pines, spruces and birches with cluster levels of detail and impostors near the camera, clumps of trees with one impostor further away, a canopy of tufts far away. Ferns under the trees, hazels and fireweed in the glades.<br />
+				<span id="status" role="status"></span><br />
+				<span id="stats"></span>
+			</small>
+		</div>
+		<script type="importmap">
+			{
+				"imports": {
+					"three": "../src/three.webgpu.js",
+					"three/webgpu": "../src/three.webgpu.js",
+					"three/tsl": "../src/three.tsl.js",
+					"three/addons/": "./jsm/",
+					"threejs-tree-gen": "https://esm.sh/gh/SamG-Coder/ProcThreeTree@17cd0e45368aeb1420b82d5a3614ed99a7a755b3?external=three&standalone"
+				},
+				"scopes": {
+					"https://esm.sh/": {
+						"three": "../src/Three.js"
+					}
+				}
+			}
+		</script>
+		<script type="module">
+
+			import * as THREE from 'three/webgpu';
+			import {
+				Fn, abs, attribute, floor, cameraPosition, color, distance, dot, exp, float, fog, hash, instanceIndex, length, luminance, max, mix, mx_noise_float, normalize,
+				diffuseColor, normalView, normalViewGeometry, normalWorld, pass, pmremTexture, positionViewDirection, transformNormalToView, positionGeometry, positionLocal, positionWorld, renderOutput, saturation, screenUV, sin, smoothstep,
+				texture, texture3D, textureLoad, time, uniform, varying, vec2, vec3, vec4, vibrance, ivec2, clamp, bool, lodDither, modelPosition
+			} from 'three/tsl';
+
+			import { Capsule } from 'three/addons/math/Capsule.js';
+			import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
+			import { Inspector } from 'three/addons/inspector/Inspector.js';
+			import { LoadingScreen } from 'three/addons/misc/LoadingScreen.js';
+			import { MeshletDrawingPipeline, createTransitionMask } from 'three/addons/pipelines/MeshletDrawingPipeline.js';
+			import { VisibilityBufferDrawingPipeline } from 'three/addons/pipelines/VisibilityBufferDrawingPipeline.js';
+			import { ImpostorAtlas } from 'three/addons/utils/ImpostorAtlas.js';
+			import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+			import { createForestModel, rules } from 'threejs-tree-gen';
+			import { SkyMesh } from 'three/addons/objects/SkyMesh.js';
+			import { TerrainGenerator } from 'three/addons/generators/TerrainGenerator.js';
+			import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
+			import { PLYLoader } from 'three/addons/loaders/PLYLoader.js';
+			import { LUTCubeLoader } from 'three/addons/loaders/LUTCubeLoader.js';
+			import { LUT3dlLoader } from 'three/addons/loaders/LUT3dlLoader.js';
+			import { lut3D } from 'three/addons/tsl/display/Lut3DNode.js';
+
+			import WebGPU from 'three/addons/capabilities/WebGPU.js';
+
+			if ( WebGPU.isAvailable() === false ) {
+
+				document.body.appendChild( WebGPU.getErrorMessage() );
+
+				throw new Error( 'No WebGPU support' );
+
+			}
+
+			const params = new URLSearchParams( location.search );
+
+			// a range of gentle hills of 16 km, ?size=metres, ?height=metres from the valleys to the peaks
+
+			const TERRAIN_SIZE = parseFloat( params.get( 'size' ) || '16000' );
+			const TERRAIN_HEIGHT = parseFloat( params.get( 'height' ) || '90' );
+
+			// the trees of a forest as dense as 500 thousand trees on 6 km
+
+			const TREES = Math.round( 500000 * ( TERRAIN_SIZE / 6000 ) ** 2 / 1000 ) * 1000;
+
+			const parameters = {
+				pipeline: params.get( 'pipeline' ) || 'Meshlet',
+				trees: parseInt( params.get( 'trees' ) || TREES ),
+				statues: parseInt( params.get( 'statues' ) || '0' ),
+				impostorRadius: 150, // the plants of the undergrowth and the statues
+				treeImpostorRadius: 300, // the single trees: their crowns are cards which simplify little, the atlas of 256 px keeps them sharp
+				clumpDistance: parseFloat( params.get( 'clumps' ) || '500' ), // metres from which the trees are grouped in clumps, drawn by the impostor of the clump
+				clumpTransition: parseFloat( params.get( 'clumpTransition' ) || '0.2' ), // the band before clumpDistance where the single trees and the clumps crossfade, a fraction of it
+				tuftDistance: parseFloat( params.get( 'tufts' ) || '1500' ), // metres from which the blocks of forest are a canopy of tufts, see createCanopy()
+				tuftTransition: parseFloat( params.get( 'tuftTransition' ) || '0.2' ), // the band before tuftDistance where the clumps and the tufts crossfade, a fraction of it
+				fernDistance: parseFloat( params.get( 'ferns' ) || '120' ), // metres up to which the ferns under the trees are drawn
+				impostorTransition: 0.3,
+				wind: params.get( 'wind' ) !== '0',
+				shadows: params.get( 'shadows' ) !== '0',
+				hour: parseFloat( params.get( 'hour' ) || '17.5' ), // late afternoon: a low, warm sun
+				mist: parseFloat( params.get( 'mist' ) || '1.05' ), // the mist of the valleys
+				haze: parseFloat( params.get( 'haze' ) || '0.4' ),
+				fog: params.get( 'fog' ) !== '0',
+				mistHeight: parseFloat( params.get( 'mistHeight' ) || '21' ), // metres over which the mist thins out by e
+				sunGlow: parseFloat( params.get( 'sunGlow' ) || '2' ),
+				undergrowth: params.get( 'undergrowth' ) !== '0', // the ferns, the hazels, the fireweed and the rocks
+				grass: params.get( 'grass' ) !== '0',
+				leafTranslucency: parseFloat( params.get( 'leafTranslucency' ) || '0.25' ), // the sun through the leaves of the trees and bushes
+				walk: params.get( 'walk' ) === '1',
+				meshlets: false,
+				lodThreshold: 8, // the projected error in pixels of the levels of detail
+				shadowMapSize: parseInt( params.get( 'shadowMapSize' ) || '1024' ),
+				shadowDistance: 1600, // metres covered by the cascades
+				shadowLodThreshold: parseFloat( params.get( 'shadowLod' ) || '6' ), // the projected error in texels of a shadow map of 1024, see shadowTexels()
+				shadowImpostorRadius: parseFloat( params.get( 'shadowImpostor' ) || '50' ), // shadow casters smaller than this in texels of a shadow map of 1024 are impostors
+				grading: params.get( 'grading' ) || 'Natural',
+				gradingStrength: 1
+			};
+
+			// the grass: blocks of blades of triangles in a square around the camera, drawn by the pipelines like the trees,
+			// ?grassRadius=metres ( half its side )
+
+			const GRASS_RADIUS = parseFloat( params.get( 'grassRadius' ) || '300' );
+			const GRASS_BLOCK = 4; // metres per side
+			const GRASS_SPACING = 0.15;
+			const GRASS_HEIGHT = 1.3; // metres, the tallest blades
+			const GRASS_FOREST_START = 0.35, GRASS_FOREST_END = 0.6; // the density of the forest map where the blades sink
+			const LAWN_TILE = 2.5; // metres of the texture of the ground under the grass
+			const LAWN_SHADE = new THREE.Color( 0.66, 0.74, 0.72 ); // the ground as dark and muted as the blades
+
+			// the trees: the bark a little darker than the maps of the library; the impostors darker and with less light through
+			// them than the meshes, whose crowns shadow themselves
+			const BARK_SHADE = 0.8;
+			const IMPOSTOR_SHADE = 0.9;
+			const IMPOSTOR_TRANSLUCENCY = 0.6;
+
+			// the plants of ProcThreeTree, see createPlant(): TREE_DETAIL of the geometry of a species ( ?detail=, the forests of
+			// the library use 0.12 ) and maps of TREE_RESOLUTION texels per side
+			const TREE_DETAIL = parseFloat( params.get( 'detail' ) || '0.08' );
+			const TREE_RESOLUTION = 512;
+
+			// the forest: clumps of up to CLUMP_TREES trees of one species, of a few sizes, in a disc of CLUMP_RADIUS metres,
+			// apart by their crowns, merged in one geometry. The forest instances CLUMP_VARIANTS of them per species, each with
+			// its impostor: an instance draws a dozen trees, the pipelines cull and keep per pass ( the view and each cascade )
+			// a dozen times fewer instances than with single trees. Under the trees of a clump grow up to CLUMP_FERNS ferns of
+			// each species. The undergrowth of the glades doesn't grow with the trees, ?trees=count
+			const CLUMP_VARIANTS = 2;
+			const CLUMP_TREES = 12;
+			const CLUMP_RADIUS = 9;
+			const CROWN_SPACING = 0.55; // the trees of a clump apart by this fraction of the sum of their crown radii
+			const CLUMP_FERNS = 24;
+			const SHRUBS = Math.round( 32000 * Math.min( ( TERRAIN_SIZE / 6000 ) ** 2, 2 ) );
+			const FLOWERS = SHRUBS * 2; // the fireweed, in stands of a few dozen plants
+
+			// the forest in blocks of BLOCK_SIZE metres, each a LOD object: near the camera the clumps of trees, drawn by a
+			// pool of instances filled with the clumps of the near blocks ( see updatePool() ), far away a canopy of tufts
+			// ( see createCanopy() ) on a grid of CANOPY_CELL metres, selected per block by the pipelines on the GPU. Only the
+			// clumps near the camera are instances of the pipelines, which keep and cull them in every pass
+			const BLOCK_SIZE = 500;
+			const CANOPY_CELL = 20;
+
+			// the positions of the blocks by cell, for the clumps of the pool fading out while their block fades into the canopy
+			// ( see createClumpFade() ), and the band of the crossfade
+			const BLOCK_COLUMNS = Math.ceil( TERRAIN_SIZE / BLOCK_SIZE ) + 2;
+			const blockMap = new THREE.DataTexture( new Float32Array( BLOCK_COLUMNS * BLOCK_COLUMNS * 4 ), BLOCK_COLUMNS, BLOCK_COLUMNS, THREE.RGBAFormat, THREE.FloatType );
+			const tuftFadeStart = uniform( 0 );
+			const tuftFadeEnd = uniform( 0 );
+			const clumpFade = uniform( 1 ); // the meshlet pipelines only: the model of the standard pipeline is the pool, not the clump
+			const treeFadeStart = uniform( 0 ); // the band of the crossfade of the single trees and the clumps, see createTreeFade()
+			const treeFadeEnd = uniform( 0 );
+			const fernFadeStart = uniform( 0 ); // the band where the ferns fade out, see createFernFade()
+			const fernFadeEnd = uniform( 0 );
+
+			// where the forest grows, see createForest(): a floor of needles and moss without grass. FOREST_MAP_SIZE texels
+			// per side over the terrain, filled again when the forest changes
+			const FOREST_MAP_SIZE = 2048;
+			const forestMap = new THREE.DataTexture( new Uint8Array( FOREST_MAP_SIZE * FOREST_MAP_SIZE ), FOREST_MAP_SIZE, FOREST_MAP_SIZE, THREE.RedFormat );
+			forestMap.magFilter = forestMap.minFilter = THREE.LinearFilter;
+
+			// the player of games_fps: a capsule with the eyes at its top, gravity, jumps
+
+			const GRAVITY = 30;
+			const STEPS_PER_FRAME = 5;
+			const EYE_HEIGHT = 1.7;
+			const PLAYER_RADIUS = 0.35;
+
+			const playerCollider = new Capsule( new THREE.Vector3(), new THREE.Vector3(), PLAYER_RADIUS );
+			const playerVelocity = new THREE.Vector3();
+			const playerDirection = new THREE.Vector3();
+			const keyStates = {};
+			const touches = new Map(); // the fingers on the screen: one looks around, two pinch to move
+			let pinchDistance = 0;
+			let playerOnFloor = false;
+
+			// the sky as seen: dimmer than the light it gives, most toward the horizon, so the tone mapping keeps it blue
+			// instead of washing it out to white. The fog takes the same colour
+			const skySaturation = uniform( 1.2 ); // see updateSun()
+			const skyDimming = ( direction ) => mix( 0.2, 0.36, smoothstep( 0, 0.35, direction.y ) );
+
+			// the grass: the center of its blocks ( the camera, not the camera of a shadow pass ) and the mean colour of the
+			// texture of the ground, which the far blades fade to
+			const grassCenter = uniform( new THREE.Vector3() );
+			const lawnAverage = new THREE.Color();
+
+			// the shade of the grass and of the ground under it, the same on both so the edge of the blades doesn't show. It
+			// follows the land: lush and darker green down in the valleys, dry and golden on the high ground and on the slopes
+			// facing the afternoon sun. Patches of three sizes break it up a little, none of them strong enough to show as a
+			// blot; the smallest fade out in the distance, where they would only shimmer
+			const lawnTint = () => {
+
+				const xz = positionWorld.xz;
+				const turned = vec2( xz.x.mul( 0.6 ).sub( xz.y.mul( 0.8 ) ), xz.x.mul( 0.8 ).add( xz.y.mul( 0.6 ) ) );
+				const near = smoothstep( 350, 60, distance( positionWorld, cameraPosition ) );
+
+				const patches = mx_noise_float( xz.mul( 0.007 ) ).mul( 0.5 )
+					.add( mx_noise_float( turned.mul( 0.029 ).add( 5.2 ) ).mul( 0.3 ) )
+					.add( mx_noise_float( xz.mul( 0.12 ).add( 11.7 ) ).mul( 0.2 ).mul( near ) );
+
+				const altitude = positionWorld.y.sub( mistFloor ).div( terrainSpan ).clamp();
+				const sunny = max( dot( normalWorld.xz, vec2( - 0.45, 0.89 ) ), 0 ).mul( 2.5 ); // the slopes facing the afternoon sun
+
+				const dryness = smoothstep( 0.1, 0.75, altitude ).mul( 0.55 ).add( sunny.mul( 0.3 ) ).add( patches.mul( 0.35 ) ).clamp();
+
+				return mix( vec3( 0.86, 1.0, 0.9 ), vec3( 1.1, 1.05, 0.8 ), dryness ).mul( patches.mul( 0.08 ).add( 1 ) );
+
+			};
+
+			// phones have no room for the info and the settings, the settings start minimized
+
+			const phone = window.matchMedia( '(pointer: coarse)' ).matches;
+
+			const status = document.getElementById( 'status' );
+			const stats = document.getElementById( 'stats' );
+
+			if ( phone ) document.getElementById( 'info' ).remove();
+			const timer = new THREE.Timer();
+
+			let renderer, scene, camera, pipelines, sunLight, csm, sky, skyEnvironment, environmentScene, environmentTarget, pmremGenerator, terrain, grass;
+			let meadow; // where the camera starts
+			let updateGrass = () => {}; // moves the blocks of grass with the camera
+
+			let resetGrass = () => {}; // places the blocks of grass again, see createForest()
+
+			let treeKinds = [], clumps = [], forests = []; // the species of the trees, their clumps with their impostors and the pool of instances of each clump
+			let blocks = [], tuftMaterial = null, poolDirty = true; // the LOD objects of the forest, the material of the tufts
+			let blockGroup = null; // the parent of the blocks, see init()
+			const forestInfo = { trees: 0, triangles: 0 };
+			let renderPipeline, grading = null; // the color grading, see setupGrading()
+			let fernKinds = [], shrubKind = null, flowerKind = null; // the plants of the undergrowth, see loadPlants()
+			let shrubs = null, flowers = null, rocks = null, rockGeometry = null; // the undergrowth of the glades, see createUndergrowth()
+			let treePools = [], fernPools = [], forestCell = 20; // the single trees and the ferns near the camera, a pool per species, and the cell of the clumps
+			let clumpSlots = [], treeSlots = [], fernSlots = null; // the free slots of the pools, see createPool()
+
+			// the air, see the fog in init() and updateSun()
+			const sunDirection = uniform( new THREE.Vector3( 0, 1, 0 ) );
+			const sunGlow = uniform( new THREE.Color() );
+			const mistFloor = uniform( 0 ); // the lowest valley
+			const terrainSpan = uniform( 1 ); // from the lowest valley to the highest peak
+			const mistDensity = uniform( 0.0018 );
+			const hazeDensity = uniform( 0.00018 ); // the haze everywhere, at Haze 1: a sixth at 1 km, two fifths at 3 km
+			const mistHeight = uniform( 28 );
+			const glowStrength = uniform( 1 );
+			const fogAmount = uniform( 1 ); // 0 turns the fog off without building the materials again
+			let trunks = new Map(); // the trunks the player collides with, in cells of TRUNK_CELL metres
+			let statueGeometry, statueImpostor, statues = null, pedestals = null, plinths = new Map(); // the statues and their pedestals
+			const TRUNK_CELL = 10; // a divisor of BLOCK_SIZE: the cells of the trunks of a block, see updatePool()
+
+			init().catch( error => {
+
+				status.textContent = error.message;
+				console.error( error );
+
+			} );
+
+			async function init() {
+
+				// the buffers of the pipelines for large forests and terrains can be larger than the default limits ( 128 MB per
+				// binding ): the limits of the adapter
+
+				const adapter = await navigator.gpu.requestAdapter();
+				const requiredLimits = { maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize, maxBufferSize: adapter.limits.maxBufferSize };
+
+				renderer = new THREE.WebGPURenderer( { antialias: true, requiredLimits } );
+				//renderer.setPixelRatio( window.devicePixelRatio );
+				renderer.setSize( window.innerWidth, window.innerHeight );
+				renderer.toneMapping = THREE.ACESFilmicToneMapping;
+				renderer.toneMappingExposure = 0.62; // the physical sky is bright
+				renderer.shadowMap.enabled = true;
+				renderer.inspector = new Inspector();
+
+				const loadingScreen = new LoadingScreen( renderer );
+				loadingScreen.show();
+
+				document.body.appendChild( renderer.domElement );
+
+				await renderer.init();
+
+				// shadow casters take coarser levels of detail than the view ( the error in shadow map texels ): three cascades draw them.
+				// The depth is drawn first: the crowns and the cards of the impostors overlap many times in the dense forest, the
+				// materials only shade what is visible
+				const options = { lodThreshold: parameters.lodThreshold, lodTransition: 0.5, shadowLodThreshold: shadowTexels( parameters.shadowLodThreshold ), impostorTransition: parameters.impostorTransition, occlusionCulling: false, depthPrepass: true };
+
+				pipelines = {
+					'Meshlet': new MeshletDrawingPipeline( options ),
+					'Visibility Buffer': new VisibilityBufferDrawingPipeline( options ),
+					'Standard (slow)': renderer.drawingPipeline
+				};
+
+				scene = new THREE.Scene();
+				scene.matrixAutoUpdate = false; // the update of its matrix would update the world matrices of the thousands of objects every frame
+
+				// the blocks of the forest, see setBlockGroup(). Their canopy casts no shadow: hidden in the shadow passes, which
+				// would walk the thousand LOD objects for nothing
+				setBlockGroup( false );
+				scene.onBeforeRender = () => blockGroup.visible = scene.overrideMaterial === null || scene.overrideMaterial.isShadowPassMaterial !== true;
+
+				// a clear physical sky around the camera; a copy without the sun disc lights the scene ( its environment map,
+				// baked again when the hour changes )
+
+				sky = new SkyMesh();
+				sky.scale.setScalar( 15000 );
+				scene.add( sky );
+
+				skyEnvironment = new SkyMesh();
+				skyEnvironment.showSunDisc.value = 0;
+
+				for ( const mesh of [ sky, skyEnvironment ] ) {
+
+					mesh.cloudCoverage.value = 0; // a clear sky
+
+				}
+
+				// the sky seen from the ground: dimmer and more saturated than the light it gives ( see skyDimming() )
+
+				const skyColor = sky.material.colorNode;
+				const viewDirection = normalize( positionWorld.sub( cameraPosition ) );
+
+				sky.material.colorNode = vec4( saturation( skyColor.rgb.mul( skyDimming( viewDirection ) ), skySaturation ), 1 );
+
+				environmentScene = new THREE.Scene();
+				environmentScene.add( skyEnvironment );
+
+				pmremGenerator = new THREE.PMREMGenerator( renderer );
+				scene.environmentIntensity = 0.16; // a dim sky fill: the sun is the key light, so the shadows read ( as webgpu_custom_fog )
+
+				// cascaded shadows: sharp near the camera, coarser up to 1.6 km away
+
+				sunLight = new THREE.DirectionalLight( 0xfff0d8, 3 );
+				sunLight.castShadow = parameters.shadows;
+				sunLight.shadow.mapSize.setScalar( parameters.shadowMapSize );
+				sunLight.shadow.bias = - 0.0002;
+				sunLight.shadow.normalBias = 0.6;
+				sunLight.shadow.camera.near = 1;
+				sunLight.shadow.camera.far = 3000;
+
+				csm = new CSMShadowNode( sunLight, { cascades: 3, maxFar: parameters.shadowDistance, mode: 'practical', lightMargin: 400 } );
+				csm.fade = true;
+				sunLight.shadow.shadowNode = csm;
+
+				scene.add( sunLight );
+
+				updateSun();
+
+				// the air: the far ground fades into the sky behind it, the colour of the sky seen in the same direction ( its
+				// environment map, as dim as the sky ), brighter and golden toward the sun where the light scatters forward. A
+				// haze everywhere ( a sixth at 1 km ) and a mist lying in the valleys, densest on their floor and gone 100 m above:
+				// the mean density along the ray, exp( - height / mistHeight ) integrated from the camera to the point
+
+				const toSky = normalize( positionWorld.sub( cameraPosition ) );
+
+				// below the horizon the sky on the horizon in the same azimuth ( the elevation stays 0.03, it does not climb to
+				// the zenith as the ray goes down ). Straight down has no azimuth: the steep rays take the whole sky, blurred
+
+				const horizontalLength = max( length( vec2( toSky.x, toSky.z ) ), 0.001 );
+				const horizonDirection = normalize( vec3( toSky.x, max( toSky.y, horizontalLength.mul( 0.03 ) ), toSky.z ) );
+				const horizonSky = pmremTexture( environmentTarget.texture, horizonDirection, float( 0.08 ) );
+				const wholeSky = pmremTexture( environmentTarget.texture, vec3( 0, 1, 0 ), float( 1 ) );
+				const airSky = mix( horizonSky, wholeSky, smoothstep( - 0.4, - 0.9, toSky.y ) );
+				const air = saturation( airSky.mul( skyDimming( vec3( 0, max( toSky.y, 0.03 ), 0 ) ) ), skySaturation );
+
+				const toward = max( dot( toSky, sunDirection ), 0 );
+				const glow = sunGlow.mul( toward.pow( 8 ).mul( 0.6 ).add( toward.pow( 3 ).mul( 0.15 ) ) ).mul( glowStrength );
+
+				const heightCamera = cameraPosition.y.sub( mistFloor ).div( mistHeight ).max( 0 );
+				const heightPoint = positionWorld.y.sub( mistFloor ).div( mistHeight ).max( 0 );
+				const rise = heightPoint.sub( heightCamera );
+				const meanMist = abs( rise ).greaterThan( 0.001 ).select( exp( heightCamera.negate() ).sub( exp( heightPoint.negate() ) ).div( rise ), exp( heightCamera.negate() ) );
+				const viewDistance = distance( positionWorld, cameraPosition );
+				const opticalDepth = viewDistance.mul( meanMist.mul( mistDensity ).add( hazeDensity ) );
+
+				scene.fogNode = fog( air.add( glow ), float( 1 ).sub( exp( opticalDepth.negate() ) ).mul( fogAmount ) );
+
+				updateFog();
+
+				// the hills of webgpu_custom_fog, smaller and flatter: a few hundred metres across, the peaks 90 m above the
+				// valleys, the small bumps damped ( a lower gain of the octaves ) and the valley floors wider
+
+				terrain = new TerrainGenerator( {
+					seed: 3,
+					size: TERRAIN_SIZE,
+					// a vertex every 8 m, 512 to 1024 quads per side: the pipelines build the clusters and levels of detail of the
+					// mesh while loading, in a time proportional to its triangles ( about 20 s for the 8 million of 2048² quads )
+					segments: Math.min( Math.max( Math.round( TERRAIN_SIZE / 8 ), 512 ), 1024 ),
+					frequency: 0.0065 * 900 / 2000, // the hills keep their size on a larger terrain, there are more of them
+					heightScale: TERRAIN_HEIGHT,
+					gain: 0.4,
+					erosion: 0.7,
+					valleyBias: 1.5,
+					talus: 0.5 // the thermal erosion rounds off the crests
+				} );
+
+
+				const terrainGroup = terrain.build();
+
+				mistFloor.value = terrain.minY;
+				terrainSpan.value = terrain.maxY - terrain.minY;
+				terrainGroup.traverse( ( object ) => object.receiveShadow = object.isMesh === true );
+				scene.add( terrainGroup );
+
+				// the ground where the grass grows is painted with grass: in the distance, where the levels of detail of the
+				// grass thin it out, it carries on. A texture of blades seen from above at two scales, turned against each
+				// other so it doesn't repeat, brighter and darker in tufts of a few metres
+
+				const meadowMask = smoothstep( 0.62, 0.8, normalWorld.y );
+
+				const lawnMap = createLawnTexture();
+				lawnMap.anisotropy = renderer.getMaxAnisotropy();
+
+				const xz = positionWorld.xz;
+				const turned = vec2( xz.x.mul( 0.77 ).sub( xz.y.mul( 0.64 ) ), xz.x.mul( 0.64 ).add( xz.y.mul( 0.77 ) ) );
+				const tufts = mx_noise_float( xz.mul( 0.09 ) ).mul( 0.5 ).add( 0.5 );
+
+				const lawn = mix( texture( lawnMap, xz.div( LAWN_TILE ) ).rgb, texture( lawnMap, turned.div( LAWN_TILE * 2.7 ) ).rgb, tufts.mul( 0.5 ).add( 0.2 ) );
+
+				terrain.material.colorNode = mix( terrain.material.colorNode, lawn.mul( color( LAWN_SHADE ) ).mul( lawnTint() ), meadowMask );
+
+				// the floor of the forest: brown needles, patches of moss
+				const needles = mix( color( 0x2a2217 ), color( 0x343a1f ), smoothstep( - 0.3, 0.5, mx_noise_float( xz.mul( 0.11 ) ) ) );
+				const forestFloor = texture( forestMap, xz.div( TERRAIN_SIZE ).add( 0.5 ) ).r;
+
+				terrain.material.colorNode = mix( terrain.material.colorNode, needles.mul( tufts.mul( 0.3 ).add( 0.85 ) ), forestFloor );
+
+				// the camera starts in the flattest low meadow near the middle
+
+				meadow = findMeadow();
+
+				camera = new THREE.PerspectiveCamera( 55, window.innerWidth / window.innerHeight, 0.1, 14000 );
+				camera.rotation.order = 'YXZ';
+
+				createGrass();
+
+				// the controls of games_fps: a click locks the pointer, the mouse looks, WASD or the arrows move, shift is
+				// faster. Floating by default, space and C go up and down; ?walk=1 or the Walk option: walking, space jumps.
+				// On touch screens a finger looks around, a pinch moves forward and back.
+				// The camera starts 70 m above the meadow, looking down over the groves toward the hills, the sun ahead and to
+				// the right ( the shadows come toward the camera )
+
+				placePlayer( meadow.x, terrain.sampleHeight( meadow.x, meadow.y ) + 70, meadow.y );
+
+				const view = new THREE.Vector3( sunLight.position.x, 0, sunLight.position.z ).normalize().applyAxisAngle( new THREE.Vector3( 0, 1, 0 ), 0.5 );
+				camera.lookAt( camera.position.x + view.x, camera.position.y - Math.tan( 0.3 ), camera.position.z + view.z );
+
+				initControls();
+
+				leafLight.value = parameters.leafTranslucency;
+				loadPlants();
+
+				// the impostors of the trees, of their clumps and of the plants: 8 azimuths and 3 elevations, the albedo, the
+				// normals and the coverage. The trees near the camera cast their shadows with their meshes, the far cascades
+				// with impostors
+
+				tuftMaterial = createTuftMaterial();
+				clumps = createClumps();
+
+				for ( const kind of treeKinds ) {
+
+					kind.impostor = createImpostor( kind, 256 );
+					kind.impostor.material.maskNode = createTreeFade( false );
+
+				}
+
+				for ( const clump of clumps ) {
+
+					clump.impostor = createImpostor( clump, 256 );
+					clump.impostor.material.maskNode = createClumpFade().and( createTreeFade( true ) );
+
+				}
+
+				// the ferns are impostors where they fade out, their meshes are drawn a few metres away only
+
+				for ( const kind of fernKinds ) {
+
+					kind.impostor = createImpostor( kind, 64 );
+					kind.impostor.material.maskNode = createFernFade();
+
+				}
+
+				shrubKind.impostor = createImpostor( shrubKind, 64 );
+				flowerKind.impostor = createImpostor( flowerKind, 64 );
+
+				createForest();
+				createUndergrowth();
+
+				if ( parameters.statues > 0 ) {
+
+					await loadStatue();
+					createStatues();
+
+				}
+
+				await setupGrading();
+
+				createGUI();
+
+				window.addEventListener( 'resize', onWindowResize );
+
+				await prepare();
+
+			}
+
+			// the lighting of thin leaves: diffuse, and the sun seen through the leaves when the camera looks toward it, and a
+			// little on their side away from it. The light of the sun carries its shadow, the leaves in the shade of others
+			// don't glow
+
+			class FoliageLightingModel extends THREE.PhysicalLightingModel {
+
+				constructor( translucency ) {
+
+					super();
+
+					this.translucency = translucency;
+
+				}
+
+				direct( input ) {
+
+					const { lightDirection, lightColor, reflectedLight } = input;
+
+					// a diffuse light only: the cards of the leaves are flat, a specular highlight would light a whole card at once
+					// when it mirrors the sun
+					reflectedLight.directDiffuse.addAssign( lightColor.mul( normalView.dot( lightDirection ).clamp() ).mul( diffuseColor.rgb ).mul( 1 / Math.PI ) );
+
+					if ( this.translucency === null ) return;
+
+					const toward = positionViewDirection.negate().dot( lightDirection ).clamp();
+					const behind = normalView.dot( lightDirection ).negate().clamp();
+					const through = toward.pow( 6 ).mul( 0.9 ).add( toward.pow( 2 ).mul( 0.15 ) ).add( behind.mul( 0.2 ) );
+
+					// a thin leaf lets through much more light than it reflects, in its hue: the dark parts glow almost as much as
+					// the light ones, yellower
+					const transmitted = diffuseColor.rgb.div( max( luminance( diffuseColor.rgb ), 0.02 ) ).mul( 0.18 ).min( 1 );
+
+					reflectedLight.directDiffuse.addAssign( lightColor.mul( transmitted ).mul( vec3( 0.75, 0.95, 0.45 ) ).mul( through.mul( this.translucency ) ) );
+
+				}
+
+				indirectSpecular() {
+
+					// no reflection of the sky either: at grazing angles it turns whole cards pale
+
+				}
+
+			}
+
+			// where the light comes through a leaf of a given colour: the green needles, most at their light fresh tips, not
+			// the brown twigs
+			const leafLight = uniform( 1 ); // the strength of the light through the leaves, see the GUI
+
+			const leafTranslucency = ( leafColor ) => {
+
+				const green = smoothstep( 0.005, 0.04, leafColor.g.sub( max( leafColor.r, leafColor.b ) ) );
+				const tips = smoothstep( 0.02, 0.2, luminance( leafColor ) );
+
+				return green.mul( mix( 0.75, 1, tips ) ).mul( leafLight );
+
+			};
+
+			class FoliageMaterial extends THREE.MeshStandardNodeMaterial {
+
+				constructor( parameters ) {
+
+					super( parameters );
+
+					this.translucency = 1; // the strength of the light through the leaves
+					this.translucencyNode = null; // where the light comes through, per fragment
+
+				}
+
+				setupLightingModel() {
+
+					const translucency = float( this.translucency );
+
+					if ( this.translucency === 0 ) return new FoliageLightingModel( null );
+
+					return new FoliageLightingModel( this.translucencyNode !== null ? translucency.mul( this.translucencyNode ) : translucency );
+
+				}
+
+			}
+
+			// the plants of ProcThreeTree: the trees of the forest, the ferns under them, the hazels and the fireweed of the
+			// glades. The library grows each from the recipe of its species and a seed, and paints its maps ( the albedo, the
+			// normals and the occlusion and roughness ). Each in one geometry of two groups, the wood and the foliage; the
+			// ferns and the flowers have no wood. The foliage is alpha tested on both sides and lets the sun through, see
+			// FoliageMaterial
+
+			function loadPlants() {
+
+				// the trees of a dense forest: grown tall, narrower than the open grown trees of the presets ( spread ), their
+				// crowns from higher up the trunk, where the lower branches died in the shade ( start ). Each species grows
+				// best in a band of the altitude of the terrain ( habitat, see createForest() ): the birches in the valleys,
+				// the spruces on the high ground, the pines between them
+				treeKinds = [
+					createPlant( 'Scots Pine', { seed: 7, height: 21, spread: 0.6, start: 0.45, habitat: [ 0.2, 0.42 ] } ),
+					createPlant( 'Norway Spruce', { seed: 3, height: 27, spread: 0.55, start: 0.3, habitat: [ 0.42, 2 ] } ),
+					createPlant( 'Silver Birch', { seed: 11, height: 18, spread: 0.8, start: 0.4, habitat: [ - 1, 0.2 ], shade: [ 0.74, 0.84, 0.8 ] } )
+				];
+
+				// the tone of the far canopy of a species ( see createCanopy() ): its foliage against the foliage of the
+				// pine, which the tufts are painted for
+
+				const reference = treeKinds[ 0 ].leafColor;
+
+				for ( const kind of treeKinds ) {
+
+					const { r, g, b } = kind.leafColor;
+
+					kind.canopyTone = new THREE.Color( r / reference.r, g / reference.g, b / reference.b );
+
+				}
+
+				// the ferns and the fireweed with their fronds, leaves and flowers as meshes ( closeup ) rather than as
+				// cards: the pipelines simplify them, and draw their impostors a few metres away
+				fernKinds = [
+					createPlant( 'Bracken', { seed: 5, closeup: true } ),
+					createPlant( 'Ostrich Fern', { seed: 9, closeup: true } )
+				];
+
+				shrubKind = createPlant( 'Common Hazel', { seed: 3, detail: 0.12, shade: [ 0.7, 0.8, 0.75 ] } );
+				flowerKind = createPlant( 'Fireweed', { seed: 2, closeup: true } );
+
+				setupWind();
+
+			}
+
+			function createPlant( species, { seed = 1, detail = TREE_DETAIL, resolution = TREE_RESOLUTION, height = 0, spread = 1, start = 0, closeup = false, habitat = null, shade = [ 1, 1, 1 ] } = {} ) {
+
+				const preset = rules( { species } );
+				const recipe = { species, seed };
+
+				if ( height > 0 ) recipe.height = height;
+				if ( spread !== 1 ) recipe.spread = preset.spread * spread;
+				if ( start > preset.start ) recipe.start = start;
+				if ( closeup === true ) recipe.detail = 'closeup';
+
+				// the model of the forests of the library: the meshes of the wood and of the foliage, reduced to a fraction
+				// of the geometry of the species ( detail )
+				const model = createForestModel( recipe, { detail, resolution, meshlets: false } );
+				const parts = model.children.filter( ( mesh ) => mesh.geometry.index.count > 0 );
+
+				// the attributes of both parts. The colours of the vertices of the library, darker inside the crown and
+				// lighter on the young shoots, as 'tint': the materials of the pipelines have no vertex colours
+				const plantGeometry = mergeGeometries( parts.map( ( { geometry } ) => {
+
+					const copy = new THREE.BufferGeometry();
+					for ( const name of [ 'position', 'normal', 'uv' ] ) copy.setAttribute( name, geometry.getAttribute( name ) );
+					copy.setAttribute( 'tint', geometry.getAttribute( 'color' ) );
+					copy.setIndex( geometry.index );
+
+					return copy;
+
+				} ), true );
+
+				plantGeometry.computeBoundingBox();
+				plantGeometry.computeBoundingSphere();
+
+				const position = plantGeometry.getAttribute( 'position' );
+				const top = plantGeometry.boundingBox.max.y;
+
+				// the position of the vertices in the plant, which the clumps of trees keep ( see createClumps() ), and a value of
+				// the plant in w: the tone of the crown and the wind follow each tree of a clump
+
+				const treeData = new Float32Array( position.count * 4 );
+
+				for ( let i = 0; i < position.count; i ++ ) {
+
+					treeData.set( [ position.getX( i ), position.getY( i ), position.getZ( i ), 0.5 ], i * 4 );
+
+				}
+
+				plantGeometry.setAttribute( 'tree', new THREE.BufferAttribute( treeData, 4 ) );
+
+				// the crown: the box of the foliage, and the distance from the trunk within which most of it is ( a few long
+				// branches reach further ), which keeps the trees of a clump apart
+
+				const leafGroup = plantGeometry.groups[ plantGeometry.groups.length - 1 ];
+				const crownBox = new THREE.Box3();
+				const vertex = new THREE.Vector3();
+				const reach = [];
+
+				for ( let i = leafGroup.start; i < leafGroup.start + leafGroup.count; i += 3 ) {
+
+					crownBox.expandByPoint( vertex.fromBufferAttribute( position, plantGeometry.index.getX( i ) ) );
+					reach.push( Math.hypot( vertex.x, vertex.z ) );
+
+				}
+
+				reach.sort( ( a, b ) => a - b );
+
+				const crownRadius = reach[ Math.floor( reach.length * 0.8 ) ];
+
+				console.log( `${ species }: ${ ( plantGeometry.index.count / 3 ).toFixed( 0 ) } triangles, ${ top.toFixed( 1 ) } m high, a crown of ${ crownRadius.toFixed( 1 ) } m` );
+
+				const tint = attribute( 'tint', 'vec3' );
+				const plant = attribute( 'tree', 'vec4' );
+				const materials = [];
+				const leafColor = new THREE.Color();
+
+				for ( const part of parts ) {
+
+					const maps = model.maps[ part.name ];
+
+					if ( part.name === 'bark' ) {
+
+						const bark = new THREE.MeshStandardNodeMaterial( { roughness: 1, metalness: 0 } );
+						bark.name = species + ' bark';
+						bark.colorNode = texture( maps.albedo ).rgb.mul( varying( tint ) ).mul( BARK_SHADE );
+						bark.normalMap = maps.normal;
+						bark.roughnessMap = maps.orm;
+
+						materials.push( bark );
+
+					} else {
+
+						// each tree of a clump in its own tone, a little brighter or darker, in patches of a few metres from
+						// yellow-green to blue-green
+						const offset = plant.w.mul( 17 );
+						const patch = smoothstep( - 0.4, 0.4, mx_noise_float( plant.xyz.mul( 0.3 ).add( offset ) ) );
+						const tone = mix( vec3( 1.06, 1.04, 0.9 ), vec3( 0.9, 0.98, 1.04 ), patch ).mul( plant.w.mul( 0.3 ).add( 0.85 ) ).mul( vec3( ...shade ) ); // and the shade of the species, lime in the maps of some
+						const leaf = texture( maps.albedo );
+
+						const foliage = new FoliageMaterial( { roughness: 0.8, metalness: 0, side: THREE.DoubleSide } );
+						foliage.name = species + ' foliage';
+						// the tint and the tone vary over the crown, much more than a leaf: per vertex
+						foliage.colorNode = vec4( leaf.rgb.mul( varying( tint.mul( tone ) ) ), leaf.a );
+						foliage.normalNode = normalViewGeometry; // the normals of the crown on both sides of the leaves
+						foliage.translucency = THREE.MathUtils.clamp( model.parameters.transmission ?? 1, 0.4, 1.4 ); // more through the leaves of a birch than through needles
+						foliage.translucencyNode = leafTranslucency( leaf.rgb );
+						foliage.alphaTest = part.material.alphaTest;
+
+						materials.push( foliage );
+
+						// the mean colour of the foliage: the texels of the albedo which are not cut out
+
+						const { data } = maps.albedo.image;
+						const sum = [ 0, 0, 0, 0 ];
+
+						for ( let i = 0; i < data.length; i += 4 ) {
+
+							if ( data[ i + 3 ] < 128 ) continue;
+
+							for ( let k = 0; k < 3; k ++ ) sum[ k ] += data[ i + k ];
+
+							sum[ 3 ] += 255;
+
+						}
+
+						leafColor.setRGB( sum[ 0 ] / sum[ 3 ], sum[ 1 ] / sum[ 3 ], sum[ 2 ] / sum[ 3 ], THREE.SRGBColorSpace ).multiply( new THREE.Color( ...shade ) );
+
+					}
+
+				}
+
+				return { species, geometry: plantGeometry, materials, height: top, habitat, leafColor, trunkRadius: ( model.parameters.radius ?? 0 ) * 1.1, crownRadius, crownBottom: crownBox.min.y, crownTop: crownBox.max.y, impostor: null };
+
+			}
+
+			// the impostor of a plant, baked by the pipelines before they draw it
+
+			function createImpostor( kind, tileWidth ) {
+
+				const baked = new ImpostorAtlas( new THREE.Mesh( kind.geometry, kind.materials ) );
+				baked.tileWidth = tileWidth;
+
+				// lit like the leaves. A view has no shadows of the crown on itself, which darken the inside of the crown of the
+				// mesh and hold back the light through it: darker, and less light through it
+				const material = new FoliageMaterial( { roughness: 0.85, metalness: 0 } );
+				material.colorNode = baked.sample( 'albedo' ).mul( vec4( vec3( IMPOSTOR_SHADE ), 1 ) );
+				material.translucency = IMPOSTOR_TRANSLUCENCY;
+				material.translucencyNode = leafTranslucency( baked.sample( 'albedo' ).rgb );
+				material.normalNode = transformNormalToView( normalize( baked.sample( 'normal' ).xyz.mul( 2 ).sub( 1 ) ) );
+				material.alphaTest = baked.alphaTest;
+				baked.material = material;
+
+				baked.screenRadius = parameters.impostorRadius;
+				baked.shadowScreenRadius = shadowTexels( parameters.shadowImpostorRadius );
+
+				return baked;
+
+			}
+
+			// the wind bends the trees by the height of their vertices, a position node evaluated by the pipelines
+
+			function setupWind() {
+
+				// each tree of a clump in its own phase
+				const tree = attribute( 'tree', 'vec4' );
+				const phase = hash( instanceIndex ).add( tree.w ).mul( 6.28 );
+
+				for ( const { height, materials } of treeKinds ) {
+
+					const bend = tree.y.div( height ).max( 0 ).pow( 2 ).mul( sin( time.mul( 1.3 ).add( phase ) ).mul( height * 0.016 ).add( height * 0.011 ) );
+
+					for ( const material of materials ) material.userData.sway = positionLocal.add( vec3( bend, 0, bend.mul( 0.5 ) ) );
+
+				}
+
+				updateWind();
+
+			}
+
+			function updateWind() {
+
+				for ( const material of [ ...treeKinds.flatMap( ( kind ) => kind.materials ), grass.material ] ) {
+
+					material.positionNode = parameters.wind ? material.userData.sway : material.userData.calm ?? null;
+					material.needsUpdate = true;
+
+				}
+
+			}
+
+			// a tiling texture of grass seen from above, LAWN_TILE metres across: layers of tapered, bent blades in every
+			// direction, the lower ones dark blue-green, lighter above, a few with golden tips and some dry. Drawn from the
+			// bottom layer up, each blade near an edge drawn again on the other side
+
+			function createLawnTexture() {
+
+				const size = 1024;
+				const canvas = document.createElement( 'canvas' );
+				canvas.width = canvas.height = size;
+
+				const context = canvas.getContext( '2d' );
+				const random = seededRandom( 41 );
+
+				context.fillStyle = '#0b1810';
+				context.fillRect( 0, 0, size, size );
+
+				const layers = [
+					{ count: 7000, root: [ 10, 28, 22 ], tip: [ 36, 62, 46 ], length: [ 40, 90 ] },
+					{ count: 6000, root: [ 20, 42, 30 ], tip: [ 62, 92, 64 ], length: [ 45, 100 ] },
+					{ count: 4500, root: [ 34, 58, 38 ], tip: [ 92, 118, 80 ], length: [ 50, 110 ] },
+					{ count: 1200, root: [ 56, 78, 46 ], tip: [ 150, 150, 92 ], length: [ 50, 105 ] }
+				];
+
+				const lean = random() * Math.PI * 2;
+
+				for ( const layer of layers ) {
+
+					for ( let i = 0; i < layer.count; i ++ ) {
+
+						const x = random() * size, y = random() * size;
+
+						// in every direction, a little more along a lean
+						const angle = random() < 0.35 ? lean + ( random() - 0.5 ) * 1.2 : random() * Math.PI * 2;
+						const length = layer.length[ 0 ] + random() * ( layer.length[ 1 ] - layer.length[ 0 ] );
+						const width = 2 + random() * 3.5;
+						const bend = ( random() - 0.5 ) * 0.5;
+
+						const shade = 0.75 + random() * 0.5;
+						const dry = random() < 0.03;
+						const root = dry ? [ 62, 62, 36 ] : layer.root;
+						const tip = dry ? [ 150, 138, 86 ] : layer.tip;
+						const rgb = ( c ) => `rgb(${ Math.min( c[ 0 ] * shade, 255 ) | 0 },${ Math.min( c[ 1 ] * shade, 255 ) | 0 },${ Math.min( c[ 2 ] * shade, 255 ) | 0 })`;
+
+						const dx = Math.cos( angle ), dy = Math.sin( angle );
+						const nx = - dy, ny = dx;
+
+						const blade = ( ox, oy ) => {
+
+							const gradient = context.createLinearGradient( x + ox, y + oy, x + ox + dx * length, y + oy + dy * length );
+							gradient.addColorStop( 0, rgb( root ) );
+							gradient.addColorStop( 1, rgb( tip ) );
+
+							context.fillStyle = gradient;
+							context.beginPath();
+
+							const steps = 6;
+							const point = ( t, side ) => {
+
+								const along = t * length, across = bend * t * t * length + side * width * ( 1 - t );
+
+								return [ x + ox + dx * along + nx * across, y + oy + dy * along + ny * across ];
+
+							};
+
+							for ( let k = 0; k <= steps; k ++ ) context.lineTo( ...point( k / steps, 1 ) );
+							for ( let k = steps; k >= 0; k -- ) context.lineTo( ...point( k / steps, - 1 ) );
+
+							context.fill();
+
+						};
+
+						const reach = length + width;
+
+						for ( const ox of [ - size, 0, size ] ) {
+
+							for ( const oy of [ - size, 0, size ] ) {
+
+								if ( x + ox + reach < 0 || x + ox - reach > size || y + oy + reach < 0 || y + oy - reach > size ) continue;
+
+								blade( ox, oy );
+
+							}
+
+						}
+
+					}
+
+				}
+
+				// its mean colour, which the far blades of grass fade to
+
+				const pixels = context.getImageData( 0, 0, size, size ).data;
+				const sum = [ 0, 0, 0 ];
+
+				for ( let i = 0; i < pixels.length; i += 4 ) for ( let c = 0; c < 3; c ++ ) sum[ c ] += pixels[ i + c ];
+
+				lawnAverage.setRGB( sum[ 0 ] / ( size * size * 255 ), sum[ 1 ] / ( size * size * 255 ), sum[ 2 ] / ( size * size * 255 ), THREE.SRGBColorSpace );
+				lawnAverage.multiply( LAWN_SHADE );
+
+				const map = new THREE.CanvasTexture( canvas );
+				map.colorSpace = THREE.SRGBColorSpace;
+				map.wrapS = map.wrapT = THREE.RepeatWrapping;
+
+				return map;
+
+			}
+
+			function seededRandom( seed ) {
+
+				return () => {
+
+					seed = ( seed * 16807 ) % 2147483647;
+
+					return ( seed - 1 ) / 2147483646;
+
+				};
+
+			}
+
+			// the density of the forest at a point, filtered like the texture of the forest map, see createForest()
+
+			function forestDensity( x, z ) {
+
+				const fu = ( x / TERRAIN_SIZE + 0.5 ) * FOREST_MAP_SIZE - 0.5, fv = ( z / TERRAIN_SIZE + 0.5 ) * FOREST_MAP_SIZE - 0.5;
+				const u = Math.floor( fu ), v = Math.floor( fv ), du = fu - u, dv = fv - v;
+
+				const top = THREE.MathUtils.lerp( forestTexel( u, v ), forestTexel( u + 1, v ), du );
+				const bottom = THREE.MathUtils.lerp( forestTexel( u, v + 1 ), forestTexel( u + 1, v + 1 ), du );
+
+				return THREE.MathUtils.lerp( top, bottom, dv );
+
+			}
+
+			function forestTexel( u, v ) {
+
+				u = THREE.MathUtils.clamp( u, 0, FOREST_MAP_SIZE - 1 );
+				v = THREE.MathUtils.clamp( v, 0, FOREST_MAP_SIZE - 1 );
+
+				return forestMap.image.data[ v * FOREST_MAP_SIZE + u ] / 255;
+
+			}
+
+			// the low, flat ground nearest the middle of the terrain
+
+			function findMeadow() {
+
+				const minY = terrain.minY, span = terrain.maxY - terrain.minY;
+				const best = new THREE.Vector2();
+				let bestScore = - Infinity;
+
+				for ( let i = 0; i < 4000; i ++ ) {
+
+					const r = Math.sqrt( i / 4000 ) * TERRAIN_SIZE * 0.3;
+					const a = i * 2.39996;
+					const x = Math.cos( a ) * r, z = Math.sin( a ) * r;
+					const altitude = ( terrain.sampleHeight( x, z ) - minY ) / span;
+					const score = terrain.sampleSlope( x, z ) * 2 - Math.abs( altitude - 0.2 ) - r / TERRAIN_SIZE;
+
+					if ( score > bestScore ) {
+
+						bestScore = score;
+						best.set( x, z );
+
+					}
+
+				}
+
+				return best;
+
+			}
+
+			// grass of blades of triangles in blocks of 4 m, instanced around the camera on the terrain where it is gentle
+			// enough. The pipelines draw it like the trees: culled by block and by cluster, the far blocks thinned by the
+			// levels of detail. Each blade is tapered and bent, sways in the wind, darker at the root, some dry
+
+			function createGrass() {
+
+				const p = terrain.parameters;
+				const half = p.size / 2;
+				const random = seededRandom( 7 );
+
+				// a block: a jittered grid of blades. A blade is three tapering quads and a tip, its data: along the blade
+				// ( 0 root .. 1 tip ), brightness, hue, dry
+
+				const rows = [ 0, 0.3, 0.55, 0.78, 1 ];
+				const cells = Math.round( GRASS_BLOCK / GRASS_SPACING );
+				const spacing = GRASS_BLOCK / cells;
+				const positions = [], normals = [], data = [], indices = [];
+				const normal = new THREE.Vector3();
+
+				for ( let iz = 0; iz < cells; iz ++ ) {
+
+					for ( let ix = 0; ix < cells; ix ++ ) {
+
+						const rootX = ( ix + random() ) * spacing - GRASS_BLOCK / 2;
+						const rootZ = ( iz + random() ) * spacing - GRASS_BLOCK / 2;
+						const height = 0.5 + ( GRASS_HEIGHT - 0.5 ) * Math.pow( random(), 1.2 );
+						const width = 0.03 + 0.03 * random();
+						const curve = 0.2 + 0.45 * random();
+						const yaw = random() * Math.PI * 2;
+						const c = Math.cos( yaw ), s = Math.sin( yaw );
+						const brightness = 0.85 + 0.3 * random(), hue = random() * 2 - 1, dry = random() < 0.03 ? 1 : 0;
+						const base = positions.length / 3;
+
+						for ( const t of rows ) {
+
+							for ( const side of t < 1 ? [ - 1, 1 ] : [ 0 ] ) {
+
+								const x = side * width * ( ( 1 - t ) * 0.75 + 0.25 ), y = t * height, z = curve * t * t * height;
+
+								positions.push( rootX + x * c - z * s, y, rootZ + x * s + z * c );
+
+								// facing its bend, tilted up so the blades light like a lawn rather than like cards
+								normal.set( - s, t * 0.5 + 0.35, c ).normalize();
+								normals.push( normal.x, normal.y, normal.z );
+
+								data.push( t, brightness, hue, dry );
+
+							}
+
+						}
+
+						for ( let k = 0; k < rows.length - 2; k ++ ) indices.push( base + 2 * k, base + 2 * k + 1, base + 2 * k + 3, base + 2 * k, base + 2 * k + 3, base + 2 * k + 2 );
+						indices.push( base + 6, base + 7, base + 8 );
+
+					}
+
+				}
+
+				const block = new THREE.BufferGeometry();
+				block.setAttribute( 'position', new THREE.Float32BufferAttribute( positions, 3 ) );
+				block.setAttribute( 'normal', new THREE.Float32BufferAttribute( normals, 3 ) );
+				block.setAttribute( 'grass', new THREE.Float32BufferAttribute( data, 4 ) );
+				block.setIndex( indices );
+
+				// dark at the root, green, golden at the tip, a little toward the colour of the meadow in the distance. The
+				// normal is the one of the blade on both sides
+
+				// the varyings of the blades are interpolated inside of them: with multisampling, a pixel center beyond a blade
+				// thinner than a pixel would extrapolate them far out of their range, lighting sparkles
+				const centroid = ( node ) => varying( node ).setInterpolation( THREE.InterpolationSamplingType.PERSPECTIVE, THREE.InterpolationSamplingMode.CENTROID );
+
+				// lit like the leaves, without the light through them: diffuse only, no highlight on the flat blades
+				const material = new FoliageMaterial( { side: THREE.DoubleSide, roughness: 0.8, metalness: 0 } );
+				material.translucency = 0;
+				const blade = attribute( 'grass', 'vec4' );
+				const along = blade.x;
+				const tint = vec3( blade.y.mul( blade.z.mul( 0.12 ).add( 1 ) ), blade.y, blade.y.mul( blade.z.mul( - 0.15 ).add( 1 ) ) );
+
+				const green = mix( mix( color( 0x0c1a0e ), color( 0x2b4529 ), smoothstep( 0, 0.45, along ) ), color( 0x4d6a3c ), smoothstep( 0.55, 1, along ) ).mul( tint );
+				const dried = mix( color( 0x2f3018 ), color( 0x7a7442 ), along );
+				const far = smoothstep( 40, GRASS_RADIUS * 0.8, distance( positionWorld.xz, grassCenter.xz ) );
+
+				material.colorNode = mix( mix( green, dried, blade.w.mul( smoothstep( 0.1, 0.6, along ) ) ), color( lawnAverage ), far.mul( 0.75 ) ).mul( centroid( lawnTint() ) ); // the tint of the land per vertex, not per pixel
+				material.normalNode = normalViewGeometry;
+
+				// the blades shade each other toward the ground: darker at the bottom, per vertex. The sky and the bounced light
+				// are blocked most ( the occlusion ), the sun a little ( the colour ). The grass casts no shadow of its own
+				const shade = centroid( smoothstep( 0, 0.75, along ) );
+
+				// it fades out with the distance, where the blades blend into the ground
+				material.aoNode = mix( mix( 0.2, 1, shade ), 1, far );
+				material.colorNode = material.colorNode.mul( mix( mix( 0.45, 1, shade ), 1, far ) );
+
+				// gusts rolling over the field, each blade with a flutter of its own: a position node of the height in the block
+				// and the position in the world, which the pipelines bound for the culling
+
+				const y = positionGeometry.y;
+				const gust = sin( time.mul( 1.6 ).sub( positionLocal.x.mul( 0.21 ) ).sub( positionLocal.z.mul( 0.13 ) ) ).mul( 0.5 ).add( 0.55 );
+				const flutter = sin( time.mul( 3.1 ).add( positionGeometry.x.mul( 7.1 ) ).add( positionGeometry.z.mul( 5.3 ) ) ).mul( 0.15 );
+				const sway = gust.add( flutter ).mul( y.mul( y ) ).mul( 0.4 );
+
+				// toward the edge of the blocks the blades sink into the ground, so the grass ends without an edge
+
+				const edge = smoothstep( GRASS_RADIUS * 0.97, GRASS_RADIUS * 0.6, distance( positionLocal.xz, grassCenter.xz ) );
+				// and toward the forest, where the ground blends into its floor: the blocks at its edge are drawn, the blades
+				// sink with the density of the forest map, so the grass doesn't end at the squares of the blocks
+				const open = smoothstep( GRASS_FOREST_END, GRASS_FOREST_START, texture( forestMap, positionLocal.xz.div( TERRAIN_SIZE ).add( 0.5 ) ).level( 0 ).r );
+				const sink = y.mul( edge.mul( open ).oneMinus() ).negate();
+
+				material.userData.sway = positionLocal.add( vec3( sway.mul( 0.8 ), sink, sway.mul( 0.6 ) ) );
+				material.userData.calm = positionLocal.add( vec3( 0, sink, 0 ) );
+				material.positionNode = parameters.wind ? material.userData.sway : material.userData.calm;
+
+				// the blocks follow the camera over the whole terrain, in a square of GRASS_RADIUS around it: slot ( i, j ) of the
+				// grid holds the block of the nearest cell to the camera of the same remainder, so a step of the camera moves one
+				// row or column of blocks to the other side, uploaded alone. A block grows where the ground is gentle ( not on
+				// rock or steep slopes ), tilted with the slope, turned by quarters, sunk where the ground curves away from it;
+				// the slots without grass are hidden far below the terrain
+
+				const side = Math.ceil( GRASS_RADIUS * 2 / GRASS_BLOCK );
+				const slots = new Int32Array( side * side * 2 ).fill( - 2147483648 );
+				const hidden = new THREE.Matrix4().makeScale( 1e-3, 1e-3, 1e-3 ).setPosition( 0, - 1e6, 0 );
+
+				const matrix = new THREE.Matrix4();
+				const position = new THREE.Vector3();
+				const quaternion = new THREE.Quaternion();
+				const turn = new THREE.Quaternion();
+				const one = new THREE.Vector3( 1, 1, 1 );
+				const up = new THREE.Vector3( 0, 1, 0 );
+				const e = GRASS_BLOCK / 2;
+
+				const blockMatrix = ( cellX, cellZ ) => {
+
+					const x = ( cellX + 0.5 ) * GRASS_BLOCK, z = ( cellZ + 0.5 ) * GRASS_BLOCK;
+
+					if ( Math.abs( x ) > half - GRASS_BLOCK || Math.abs( z ) > half - GRASS_BLOCK ) return hidden;
+					// toward the steep slopes the blocks sink into the ground, only the tips of the blades show, so the grass
+					// doesn't end at the squares of the blocks
+					const lush = THREE.MathUtils.smoothstep( THREE.MathUtils.smoothstep( terrain.sampleSlope( x, z ), 0.62, 0.8 ), 0.15, 0.6 );
+
+					if ( lush === 0 ) return hidden;
+					if ( Math.min( forestDensity( x - e, z - e ), forestDensity( x + e, z - e ), forestDensity( x - e, z + e ), forestDensity( x + e, z + e ) ) >= GRASS_FOREST_END ) return hidden;
+
+					const y = terrain.sampleHeight( x, z );
+					const left = terrain.sampleHeight( x - e, z ), right = terrain.sampleHeight( x + e, z );
+					const back = terrain.sampleHeight( x, z - e ), front = terrain.sampleHeight( x, z + e );
+
+					normal.set( left - right, 2 * e, back - front ).normalize();
+
+					// the plane through the middle against the ground at the corners
+					let sink = 0.04;
+
+					for ( const [ cx, cz ] of [[ - e, - e ], [ e, - e ], [ - e, e ], [ e, e ]] ) {
+
+						const plane = y + ( right - left ) / ( 2 * e ) * cx + ( front - back ) / ( 2 * e ) * cz;
+						sink = Math.max( sink, plane - terrain.sampleHeight( x + cx, z + cz ) + 0.04 );
+
+					}
+
+					const quarter = ( Math.imul( cellX, 73856093 ) ^ Math.imul( cellZ, 19349663 ) ) & 3;
+
+					position.set( x, y - sink - ( 1 - lush ) * GRASS_HEIGHT, z );
+					quaternion.setFromUnitVectors( up, normal ).multiply( turn.setFromAxisAngle( up, quarter * Math.PI / 2 ) );
+
+					return matrix.compose( position, quaternion, one );
+
+				};
+
+				grass = new THREE.InstancedMesh( block, material, side * side );
+				grass.frustumCulled = false; // the blocks move with the camera
+				grass.castShadow = false; // its shadow is the darkness at the bottom of the blades, see the occlusion above
+				grass.receiveShadow = true;
+				grass.visible = parameters.grass;
+				scene.add( grass );
+
+				let lastX = null, lastZ = null;
+
+				resetGrass = () => {
+
+					slots.fill( - 2147483648 );
+					lastX = lastZ = null;
+
+				};
+
+				updateGrass = ( cameraPosition ) => {
+
+					const cameraX = Math.floor( cameraPosition.x / GRASS_BLOCK ), cameraZ = Math.floor( cameraPosition.z / GRASS_BLOCK );
+
+					if ( cameraX === lastX && cameraZ === lastZ ) return;
+
+					lastX = cameraX;
+					lastZ = cameraZ;
+
+					const instanceMatrix = grass.instanceMatrix;
+					const ranges = instanceMatrix.updateRanges;
+					let changed = 0;
+
+					instanceMatrix.clearUpdateRanges();
+
+					for ( let j = 0; j < side; j ++ ) {
+
+						const cellZ = j + side * Math.round( ( cameraZ - j ) / side );
+
+						for ( let i = 0; i < side; i ++ ) {
+
+							const cellX = i + side * Math.round( ( cameraX - i ) / side );
+							const slot = j * side + i;
+
+							if ( slots[ slot * 2 ] === cellX && slots[ slot * 2 + 1 ] === cellZ ) continue;
+
+							slots[ slot * 2 ] = cellX;
+							slots[ slot * 2 + 1 ] = cellZ;
+
+							grass.setMatrixAt( slot, blockMatrix( cellX, cellZ ) );
+
+							const last = ranges[ ranges.length - 1 ];
+
+							if ( last !== undefined && last.start + last.count === slot * 16 ) last.count += 16;
+							else instanceMatrix.addUpdateRange( slot * 16, 16 );
+
+							changed ++;
+
+						}
+
+					}
+
+					if ( changed > side * side / 2 ) instanceMatrix.clearUpdateRanges();
+
+					instanceMatrix.needsUpdate = true;
+
+				};
+
+				const blades = cells * cells;
+
+				console.log( `grass: ${ side * side } blocks of ${ blades } blades ( ${ indices.length / 3 } triangles ) in ${ GRASS_RADIUS * 2 } m around the camera, ${ formatCount( side * side * blades ) } blades at most` );
+
+			}
+
+			// the clumps of trees: up to CLUMP_TREES trees of a species, of a few sizes, slender and bushy, in a disc, apart by
+			// their crowns so they don't grow into each other. Each tree keeps its position in the tree and a value of its own
+			// in the 'tree' attribute ( see createPlant() ). Merged in one geometry of two groups: the bark of all trees, then
+			// their leaves. The ferns under the trees are not in it: they are drawn near the camera only, see addFerns()
+
+			function createClumps() {
+
+				const random = seededRandom( 23 );
+
+				const matrix = new THREE.Matrix4();
+				const position = new THREE.Vector3();
+				const quaternion = new THREE.Quaternion();
+				const scale = new THREE.Vector3();
+				const up = new THREE.Vector3( 0, 1, 0 );
+
+				const list = [];
+
+				for ( let species = 0; species < treeKinds.length; species ++ ) {
+
+					const kind = treeKinds[ species ];
+					const source = kind.geometry;
+					const [ barkGroup, leafGroup ] = source.groups;
+					const indexCount = source.index.count;
+
+					for ( let variant = 0; variant < CLUMP_VARIANTS; variant ++ ) {
+
+						const trees = [];
+
+						for ( let attempt = 0; attempt < 4000 && trees.length < CLUMP_TREES; attempt ++ ) {
+
+							const r = Math.sqrt( random() ) * CLUMP_RADIUS, a = random() * Math.PI * 2;
+							const x = Math.cos( a ) * r, z = Math.sin( a ) * r;
+
+							// mostly small and medium, a few tall ones, taller toward the middle of the clump
+							const size = ( 0.6 + random() * random() * 0.75 ) * ( 1.1 - 0.25 * r / CLUMP_RADIUS );
+							const width = size * ( 0.75 + random() * 0.45 );
+
+							if ( trees.some( ( tree ) => Math.hypot( tree.x - x, tree.z - z ) < ( tree.width + width ) * kind.crownRadius * CROWN_SPACING ) ) continue;
+
+							trees.push( { x, z, size, width, angle: random() * Math.PI * 2, shade: random() } );
+
+						}
+
+						const geometries = trees.map( ( tree ) => {
+
+							const geometry = source.clone();
+							const data = geometry.getAttribute( 'tree' );
+
+							for ( let i = 0; i < data.count; i ++ ) data.setW( i, tree.shade );
+
+							position.set( tree.x, 0, tree.z );
+							quaternion.setFromAxisAngle( up, tree.angle );
+							scale.set( tree.width, tree.size, tree.width );
+
+							return geometry.applyMatrix4( matrix.compose( position, quaternion, scale ) );
+
+						} );
+
+						const geometry = mergeGeometries( geometries );
+
+						// the indices of the bark of all trees, then of their leaves
+
+						const index = geometry.index.array;
+						const sorted = new index.constructor( index.length );
+						let offset = 0;
+
+						for ( const group of [ barkGroup, leafGroup ] ) {
+
+							for ( let i = 0; i < trees.length; i ++ ) {
+
+								sorted.set( index.subarray( i * indexCount + group.start, i * indexCount + group.start + group.count ), offset );
+								offset += group.count;
+
+							}
+
+						}
+
+						geometry.setIndex( new THREE.BufferAttribute( sorted, 1 ) );
+						geometry.clearGroups();
+						geometry.addGroup( 0, barkGroup.count * trees.length, 0 );
+						geometry.addGroup( barkGroup.count * trees.length, leafGroup.count * trees.length, 1 );
+						geometry.computeBoundingBox();
+						geometry.computeBoundingSphere();
+
+						for ( const g of geometries ) g.dispose();
+
+						// the transforms of the trees in the clump, which place the single trees near the camera
+
+						const locals = new Float32Array( trees.length * 16 );
+
+						trees.forEach( ( tree, i ) => {
+
+							position.set( tree.x, 0, tree.z );
+							quaternion.setFromAxisAngle( up, tree.angle );
+							scale.set( tree.width, tree.size, tree.width );
+							matrix.compose( position, quaternion, scale ).toArray( locals, i * 16 );
+
+						} );
+
+						// the ferns under the trees, away from the trunks and a little beyond the disc: x, z, the angle and
+						// the size of each, per species of fern
+
+						const ferns = fernKinds.map( () => [] );
+
+						for ( let attempt = 0; attempt < CLUMP_FERNS * ferns.length * 3; attempt ++ ) {
+
+							const r = Math.sqrt( random() ) * ( CLUMP_RADIUS + 3 ), a = random() * Math.PI * 2;
+							const x = Math.cos( a ) * r, z = Math.sin( a ) * r;
+							const spots = ferns[ Math.floor( random() * ferns.length ) ];
+
+							if ( spots.length === CLUMP_FERNS * 4 ) continue;
+							if ( trees.some( ( tree ) => Math.hypot( tree.x - x, tree.z - z ) < kind.trunkRadius * tree.width + 0.5 ) ) continue;
+
+							spots.push( x, z, random() * Math.PI * 2, 0.7 + random() * 0.6 );
+
+						}
+
+						list.push( { kind, species, geometry, materials: kind.materials, trees, locals, ferns: ferns.map( ( spots ) => new Float32Array( spots ) ), height: kind.height } );
+
+					}
+
+				}
+
+				console.log( `clumps: ${ list.map( ( clump ) => clump.trees.length ).join( ', ' ) } trees, ${ list.map( ( clump ) => formatCount( clump.geometry.index.count / 3 ) ).join( ', ' ) } triangles` );
+
+				return list;
+
+			}
+
+			// the far forest: the canopy of the clumps of a block, a grid of CANOPY_CELL metres raised over the ground to the
+			// crowns where the clumps grow ( see the heights of the canopy in createForest() ), sunk under it where they don't,
+			// so the edges of the forest go down to the ground. The tufts are the crowns of the clumps on it, lit and shaded by
+			// their texture ( see createTuftMaterial() ); 'tuft' is the height on it, the low parts darker. Its normals lean
+			// up, a soft canopy lit by the sun. Neighbor blocks share the vertices of their edges
+
+			function createCanopy( block, canopy, canopyKinds, columns ) {
+
+				const quads = BLOCK_SIZE / CANOPY_CELL;
+				const side = quads + 1;
+				const half = TERRAIN_SIZE / 2;
+				const { x: cx, y: cy, z: cz } = block.position;
+
+				const vertices = new Float32Array( side * side * 3 );
+				const heights = new Float32Array( side * side );
+				const tones = new Float32Array( side * side * 3 ).fill( 1 );
+
+				for ( let j = 0; j < side; j ++ ) {
+
+					for ( let i = 0; i < side; i ++ ) {
+
+						const x = block.userData.x * BLOCK_SIZE + i * CANOPY_CELL;
+						const z = block.userData.z * BLOCK_SIZE + j * CANOPY_CELL;
+						const u = Math.min( Math.max( Math.round( ( x + half ) / CANOPY_CELL ), 0 ), columns - 1 );
+						const v = Math.min( Math.max( Math.round( ( z + half ) / CANOPY_CELL ), 0 ), columns - 1 );
+						const k = j * side + i;
+
+						// the crowns a little higher or lower at each vertex, the same on the edges shared with neighbor blocks
+						const lump = Math.sin( u * 12.9898 + v * 78.233 ) * 43758.5453 % 1;
+						const h = canopy[ v * columns + u ] > 0 ? canopy[ v * columns + u ] + lump * 2.5 : 0;
+
+						vertices[ k * 3 ] = x - cx;
+						vertices[ k * 3 + 1 ] = terrain.sampleHeight( x, z ) + ( h > 0 ? h : - 3 ) - cy;
+						vertices[ k * 3 + 2 ] = z - cz;
+
+						// the height in the crowns of the species which grows here, and the tone of its foliage
+
+						const kind = treeKinds[ canopyKinds[ v * columns + u ] - 1 ];
+
+						if ( kind !== undefined ) {
+
+							heights[ k ] = h / ( kind.crownTop * 0.98 );
+							kind.canopyTone.toArray( tones, k * 3 );
+
+						}
+
+					}
+
+				}
+
+				// the triangles with a corner on the canopy
+
+				const indices = [];
+
+				for ( let j = 0; j < quads; j ++ ) {
+
+					for ( let i = 0; i < quads; i ++ ) {
+
+						const a = j * side + i, b = a + 1, c = a + side, d = c + 1;
+
+						if ( heights[ a ] > 0 || heights[ b ] > 0 || heights[ c ] > 0 ) indices.push( a, c, b );
+						if ( heights[ b ] > 0 || heights[ c ] > 0 || heights[ d ] > 0 ) indices.push( b, c, d );
+
+					}
+
+				}
+
+				if ( indices.length === 0 ) return null;
+
+				const geometry = new THREE.BufferGeometry();
+				geometry.setAttribute( 'position', new THREE.BufferAttribute( vertices, 3 ) );
+				geometry.setIndex( indices );
+				geometry.computeVertexNormals();
+
+				const normal = geometry.getAttribute( 'normal' );
+
+				for ( let i = 0; i < normal.count; i ++ ) {
+
+					const nx = normal.getX( i ), ny = normal.getY( i ) + 1.2, nz = normal.getZ( i );
+					const length = Math.hypot( nx, ny, nz );
+
+					normal.setXYZ( i, nx / length, ny / length, nz / length );
+
+				}
+
+				geometry.setAttribute( 'tuft', new THREE.BufferAttribute( heights, 1 ) );
+				geometry.setAttribute( 'tone', new THREE.BufferAttribute( tones, 3 ) );
+				geometry.computeBoundingBox();
+				geometry.computeBoundingSphere();
+
+				const mesh = new THREE.Mesh( geometry, tuftMaterial );
+				mesh.receiveShadow = true;
+
+				return mesh;
+
+			}
+
+			// the needles of the tufts: a tiling texture of clumps of needles seen from afar, dark green in the gaps, each clump
+			// lighter on its side toward the sky, painted once. Each clump near an edge is drawn again on the other side
+
+			function createCanopyTexture() {
+
+				const size = 256;
+				const canvas = document.createElement( 'canvas' );
+				canvas.width = canvas.height = size;
+
+				const context = canvas.getContext( '2d' );
+				const random = seededRandom( 29 );
+
+				context.fillStyle = '#14230e';
+				context.fillRect( 0, 0, size, size );
+
+				for ( let i = 0; i < 900; i ++ ) {
+
+					const x = random() * size, y = random() * size;
+					const radius = 5 + random() * 10;
+					const light = 0.6 + random() * 0.6;
+					const rgb = ( r, g, b ) => `rgb(${ r * light | 0 },${ g * light | 0 },${ b * light | 0 })`;
+
+					for ( const ox of [ - size, 0, size ] ) {
+
+						for ( const oy of [ - size, 0, size ] ) {
+
+							const cx = x + ox, cy = y + oy;
+
+							if ( cx + radius < 0 || cx - radius > size || cy + radius < 0 || cy - radius > size ) continue;
+
+							const gradient = context.createRadialGradient( cx - radius * 0.35, cy - radius * 0.35, 0, cx, cy, radius );
+							gradient.addColorStop( 0, rgb( 75, 125, 52 ) );
+							gradient.addColorStop( 0.6, rgb( 41, 76, 36 ) );
+							gradient.addColorStop( 1, 'rgba(20,35,14,0)' );
+
+							context.fillStyle = gradient;
+							context.beginPath();
+							context.arc( cx, cy, radius, 0, Math.PI * 2 );
+							context.fill();
+
+						}
+
+					}
+
+				}
+
+				const map = new THREE.CanvasTexture( canvas );
+				map.colorSpace = THREE.SRGBColorSpace;
+				map.wrapS = map.wrapT = THREE.RepeatWrapping;
+				map.anisotropy = 8;
+
+				return map;
+
+			}
+
+			// the canopy of the tufts: the needles in the world, seen from above on the top of the tufts and from the side on
+			// their flanks, shadowed toward their bottom, tinted per clump like the trees
+
+			// the clumps of a block fading out while its canopy fades in ( LOD.transition ): the complementary dither mask of
+			// the pipelines, by the distance of the camera ( not the camera of a shadow pass ) to the block of the clump
+
+			function createClumpFade() {
+
+				const offset = Math.floor( BLOCK_COLUMNS / 2 );
+				const cell = clamp( ivec2( floor( modelPosition.xz.div( BLOCK_SIZE ) ) ).add( offset ), ivec2( 0 ), ivec2( BLOCK_COLUMNS - 1 ) );
+				const block = textureLoad( blockMap, cell ).xyz;
+				const amount = distance( grassCenter, block ).sub( tuftFadeStart ).div( max( tuftFadeEnd.sub( tuftFadeStart ), 1e-3 ) ).mul( clumpFade );
+
+				return createTransitionMask( amount, bool( false ) );
+
+			}
+
+			// the single trees fading out over the band before the distance of the clumps while the clumps fade in, by the
+			// distance of the fragment to the camera: complementary masks on the impostor of the tree and on the impostors of
+			// the clumps. The trees are impostors that far, in the view and in the shadows
+
+			function createTreeFade( clump ) {
+
+				const amount = distance( grassCenter, positionWorld ).sub( treeFadeStart ).div( max( treeFadeEnd.sub( treeFadeStart ), 1e-3 ) );
+				const mask = createTransitionMask( amount, bool( clump ) );
+
+				return clump ? amount.greaterThan( 0 ).and( mask ) : mask;
+
+			}
+
+			// the ferns fading out before the distance up to which they are drawn, by the distance of the fragment to the camera
+
+			function createFernFade() {
+
+				const amount = distance( grassCenter, positionWorld ).sub( fernFadeStart ).div( max( fernFadeEnd.sub( fernFadeStart ), 1e-3 ) );
+
+				return createTransitionMask( amount, bool( false ) );
+
+			}
+
+			function createTuftMaterial() {
+
+				const map = createCanopyTexture();
+				const p = positionWorld;
+				// two scales: the crowns of the tufts, and patches of a few crowns which still show from afar
+				const above = mix( texture( map, p.xz.div( 18 ) ).rgb, texture( map, p.zx.div( 75 ) ).rgb, 0.5 );
+				const side = texture( map, vec2( p.x.add( p.z ).mul( 0.7 ), p.y ).div( 18 ) ).rgb;
+				const needles = mix( side, above, smoothstep( 0.45, 0.8, normalWorld.y ) );
+				const height = attribute( 'tuft', 'float' );
+
+				// diffuse only: the sun low behind the far canopy would make a sheen on it
+				const material = new THREE.MeshLambertNodeMaterial();
+				material.name = 'Tufts';
+				material.maskNode = lodDither(); // the crossfade of the blocks, per instance in the meshlet pipelines
+				material.colorNode = needles.mul( mix( 0.6, 1.3, height ) ).mul( attribute( 'tone', 'vec3' ) ); // the foliage of the species
+				material.aoNode = mix( 0.35, 0.9, height ); // the light of the sky in the canopy, like the inside of the crowns
+
+				return material;
+
+			}
+
+			function updateTufts() {
+
+				for ( const block of blocks ) {
+
+					block.levels[ 1 ].distance = parameters.tuftDistance;
+					block.levels[ 1 ].hysteresis = parameters.tuftTransition;
+
+				}
+
+				tuftFadeEnd.value = parameters.tuftDistance;
+				tuftFadeStart.value = parameters.tuftDistance * ( 1 - parameters.tuftTransition );
+
+				poolDirty = true;
+				if ( blockGroup.isBundleGroup === true ) blockGroup.needsUpdate = true; // captured again with the new distances of the levels
+
+			}
+
+			// the forest covers the hills: everywhere but the valley floors, the steep slopes and the high crests, with glades of a
+			// few hundred metres and a meadow where the camera starts. The clumps on a jittered grid, its cell sized for the
+			// number of trees, each a variant turned and scaled, sheared with the slope ( the trees stay upright ) and sunk where
+			// the ground curves away under a tree. The clumps are kept per block, the canopy of the far blocks is built from
+			// their crowns
+
+			function createForest() {
+
+				for ( const block of blocks ) {
+
+					blockGroup.remove( block );
+					block.levels[ 1 ].object.geometry.dispose();
+
+				}
+
+				blocks = [];
+				trunks = new Map();
+				forestInfo.trees = forestInfo.triangles = 0;
+
+				const random = seededRandom( 13 );
+				const minY = terrain.minY, span = terrain.maxY - terrain.minY;
+				const noise = new ImprovedNoise();
+				const half = TERRAIN_SIZE * 0.47;
+				const smoothstep = THREE.MathUtils.smoothstep;
+
+				// how likely a clump is at a point
+				const cover = ( x, z ) => {
+
+					const altitude = ( terrain.sampleHeight( x, z ) - minY ) / span;
+
+					if ( altitude < 0.05 || altitude > 0.7 ) return 0;
+					if ( Math.hypot( x - meadow.x, z - meadow.y ) < 45 + CLUMP_RADIUS ) return 0;
+
+					const glades = smoothstep( noise.noise( x * 0.0035, z * 0.0035, 7.3 ), - 0.3, - 0.08 );
+					const thin = 0.65 + 0.35 * smoothstep( noise.noise( x * 0.02, z * 0.02, 1.7 ), - 0.35, 0.2 );
+					const ground = smoothstep( terrain.sampleSlope( x, z ), 0.55, 0.7 ) * smoothstep( altitude, 0.05, 0.1 ) * ( 1 - smoothstep( altitude, 0.55, 0.7 ) );
+
+					return glades * thin * ground;
+
+				};
+
+				// the share of the terrain covered, then the cell for the number of clumps
+
+				let covered = 0;
+
+				for ( let i = 0; i < 20000; i ++ ) covered += cover( ( random() * 2 - 1 ) * half, ( random() * 2 - 1 ) * half );
+
+				const treesPerClump = clumps.reduce( ( sum, clump ) => sum + clump.trees.length, 0 ) / clumps.length;
+				const cell = Math.max( Math.sqrt( covered / 20000 * ( 2 * half ) ** 2 / ( parameters.trees / treesPerClump ) ), CLUMP_RADIUS * 1.2 );
+				forestCell = cell;
+				const cells = Math.floor( 2 * half / cell );
+
+				// stands of similar trees: regional fields for the size and the tone, a few hundred metres across
+				const region = ( x, z, seed ) => noise.noise( x * 0.004, z * 0.004, seed ) * 0.5 + 0.5;
+
+				// tints of the clumps, multiplied with the needles and the bark: mild, so the bark keeps its colour. Yellow-green,
+				// green, blue-green, a few dry ones
+				const palette = [ new THREE.Color( 1.1, 1.05, 0.82 ), new THREE.Color( 1, 1, 0.95 ), new THREE.Color( 0.85, 0.95, 1.02 ) ];
+				const dry = new THREE.Color( 1.25, 1.05, 0.7 );
+
+				const shear = new THREE.Matrix4();
+				const matrix = new THREE.Matrix4();
+				const position = new THREE.Vector3();
+				const quaternion = new THREE.Quaternion();
+				const scale = new THREE.Vector3();
+				const up = new THREE.Vector3( 0, 1, 0 );
+				const tint = new THREE.Color();
+				const e = CLUMP_RADIUS * 0.5;
+
+				// the height of the crowns above the ground on the grid of the canopy: each clump a dome a little wider than
+				// its trees, so the crowns of neighbor clumps close up seen from afar
+
+				const columns = Math.floor( TERRAIN_SIZE / CANOPY_CELL ) + 1;
+				const canopy = new Float32Array( columns * columns );
+				const canopyKinds = new Uint8Array( columns * columns ); // the species of the highest crowns, from 1
+				const crownTop = ( kind ) => kind.crownTop * 0.85;
+
+				// how well a species grows at an altitude, see loadPlants(): none is ever absent, the stands mix where they meet
+				const habitat = ( kind, altitude ) => 0.12 + smoothstep( altitude, kind.habitat[ 0 ] - 0.1, kind.habitat[ 0 ] + 0.05 ) * ( 1 - smoothstep( altitude, kind.habitat[ 1 ] - 0.05, kind.habitat[ 1 ] + 0.1 ) );
+
+				const blockCells = new Map(); // the clumps of each block, per variant
+				const discs = []; // x, z and radius of the clumps
+
+				for ( let j = 0; j < cells; j ++ ) {
+
+					for ( let i = 0; i < cells; i ++ ) {
+
+						const x = - half + ( i + 0.5 + ( random() - 0.5 ) * 0.7 ) * cell;
+						const z = - half + ( j + 0.5 + ( random() - 0.5 ) * 0.7 ) * cell;
+
+						if ( random() >= cover( x, z ) ) continue;
+
+						// the species by the altitude, higher or lower with the stand, then one of its clumps
+
+						const altitude = ( terrain.sampleHeight( x, z ) - minY ) / span + ( region( x, z, 23.9 ) - 0.5 ) * 0.35;
+						const weights = treeKinds.map( ( kind ) => habitat( kind, altitude ) );
+
+						let species = 0, pick = random() * weights.reduce( ( sum, weight ) => sum + weight, 0 );
+
+						while ( species < weights.length - 1 && pick >= weights[ species ] ) pick -= weights[ species ++ ];
+
+						const variant = species * CLUMP_VARIANTS + Math.floor( random() * CLUMP_VARIANTS );
+						const clump = clumps[ variant ];
+						const angle = random() * Math.PI * 2;
+						const size = ( 0.85 + random() * 0.3 ) * ( 0.8 + region( x, z, 3.1 ) * 0.4 );
+						const cos = Math.cos( angle ), sin = Math.sin( angle );
+
+						const bx = Math.floor( x / BLOCK_SIZE ), bz = Math.floor( z / BLOCK_SIZE );
+						const blockKey = bx + ',' + bz;
+
+						if ( blockCells.has( blockKey ) === false ) blockCells.set( blockKey, { x: bx, z: bz, center: new THREE.Vector3(), count: 0, matrices: clumps.map( () => [] ), colors: clumps.map( () => [] ), trunks: [] } );
+
+						const blockCell = blockCells.get( blockKey );
+
+						// the plane of the slope, and the trees sunk under it where the ground is lower
+						const y = terrain.sampleHeight( x, z );
+						const slopeX = THREE.MathUtils.clamp( ( terrain.sampleHeight( x + e, z ) - terrain.sampleHeight( x - e, z ) ) / ( 2 * e ), - 0.6, 0.6 );
+						const slopeZ = THREE.MathUtils.clamp( ( terrain.sampleHeight( x, z + e ) - terrain.sampleHeight( x, z - e ) ) / ( 2 * e ), - 0.6, 0.6 );
+
+						let sink = 0.3;
+
+						for ( const tree of clump.trees ) {
+
+							// the tree in the world: turned by - angle around y, scaled
+							const tx = x + ( tree.x * cos + tree.z * sin ) * size;
+							const tz = z + ( tree.z * cos - tree.x * sin ) * size;
+
+							sink = Math.max( sink, y + slopeX * ( tx - x ) + slopeZ * ( tz - z ) - terrain.sampleHeight( tx, tz ) + 0.3 );
+
+							blockCell.trunks.push( tx, tz, clump.kind.trunkRadius * tree.width * size );
+
+						}
+
+						shear.set( 1, 0, 0, 0, slopeX, 1, slopeZ, 0, 0, 0, 1, 0, 0, 0, 0, 1 );
+						quaternion.setFromAxisAngle( up, angle );
+						scale.setScalar( size );
+
+						matrix.compose( position.set( 0, 0, 0 ), quaternion, scale ).premultiply( shear ).setPosition( x, y - Math.min( sink, 2.5 ), z );
+
+						// tone: the stand picks a mix of the palette, each clump a little brighter or darker, and a few dry ones
+
+						const tone = region( x, z, 11.7 ) * 2;
+						const toneIndex = Math.min( Math.floor( tone ), 1 );
+
+						tint.copy( palette[ toneIndex ] ).lerp( palette[ toneIndex + 1 ], tone - toneIndex );
+						if ( random() < 0.05 ) tint.lerp( dry, 0.4 + random() * 0.4 );
+						tint.multiplyScalar( 0.85 + random() * 0.25 );
+
+						blockCell.center.add( position.set( x, y, z ) );
+						blockCell.count ++;
+						matrix.toArray( blockCell.matrices[ variant ], blockCell.matrices[ variant ].length );
+						tint.toArray( blockCell.colors[ variant ], blockCell.colors[ variant ].length );
+						discs.push( x, z, ( CLUMP_RADIUS + 2 ) * size );
+
+						forestInfo.trees += clump.trees.length;
+						forestInfo.triangles += clump.geometry.index.count / 3;
+
+						// the dome of the clump on the canopy
+
+						const radius = ( CLUMP_RADIUS + 4 ) * size;
+						const top = crownTop( clump.kind ) * size;
+						const u0 = ( x + TERRAIN_SIZE / 2 ) / CANOPY_CELL, v0 = ( z + TERRAIN_SIZE / 2 ) / CANOPY_CELL, r = radius / CANOPY_CELL;
+
+						for ( let v = Math.max( Math.ceil( v0 - r ), 0 ); v <= Math.min( Math.floor( v0 + r ), columns - 1 ); v ++ ) {
+
+							for ( let u = Math.max( Math.ceil( u0 - r ), 0 ); u <= Math.min( Math.floor( u0 + r ), columns - 1 ); u ++ ) {
+
+								const d = ( ( u - u0 ) ** 2 + ( v - v0 ) ** 2 ) / ( r * r );
+
+								const crown = top * ( 0.75 + 0.25 * ( 1 - d ) );
+
+								if ( d < 1 && crown > canopy[ v * columns + u ] ) {
+
+									canopy[ v * columns + u ] = crown;
+									canopyKinds[ v * columns + u ] = clump.species + 1;
+
+								}
+
+							}
+
+						}
+
+					}
+
+				}
+
+				// the blocks: a LOD object each, the near level drawn by the pool, the far level the canopy
+
+				for ( const blockCell of blockCells.values() ) {
+
+					const block = new THREE.LOD();
+					block.transition = true;
+					block.position.copy( blockCell.center.divideScalar( blockCell.count ) );
+					block.userData = {
+						x: blockCell.x, z: blockCell.z, inPool: false, cells: [],
+						matrices: blockCell.matrices.map( ( list ) => new Float32Array( list ) ),
+						colors: blockCell.colors.map( ( list ) => new Float32Array( list ) ),
+						trunks: new Float32Array( blockCell.trunks )
+					};
+
+					const shell = createCanopy( block, canopy, canopyKinds, columns );
+
+					block.addLevel( new THREE.Group(), 0 );
+					block.addLevel( shell !== null ? shell : new THREE.Group(), parameters.tuftDistance, parameters.tuftTransition );
+					block.updateMatrixWorld();
+
+					// static: a thousand blocks would compose their matrices every frame
+					block.traverse( ( object ) => object.matrixAutoUpdate = false );
+
+					blockGroup.add( block );
+					blocks.push( block );
+
+				}
+
+				// the positions of the blocks by cell, see createClumpFade()
+
+				const blockData = blockMap.image.data;
+				const blockOffset = Math.floor( BLOCK_COLUMNS / 2 );
+
+				for ( const block of blocks ) block.position.toArray( blockData, ( ( block.userData.z + blockOffset ) * BLOCK_COLUMNS + block.userData.x + blockOffset ) * 4 );
+
+				blockMap.needsUpdate = true;
+
+				updateTufts();
+				createPool();
+
+				// the map of the forest: the discs of the clumps, blurred a little for a soft edge of the floor of needles
+
+				const map = forestMap.image.data;
+				const texel = TERRAIN_SIZE / FOREST_MAP_SIZE;
+
+				map.fill( 0 );
+
+				for ( let i = 0; i < discs.length; i += 3 ) {
+
+					const [ x, z, radius ] = [ discs[ i ] / texel + FOREST_MAP_SIZE / 2, discs[ i + 1 ] / texel + FOREST_MAP_SIZE / 2, discs[ i + 2 ] / texel ];
+
+					for ( let v = Math.max( Math.floor( z - radius ), 0 ); v <= Math.min( Math.ceil( z + radius ), FOREST_MAP_SIZE - 1 ); v ++ ) {
+
+						for ( let u = Math.max( Math.floor( x - radius ), 0 ); u <= Math.min( Math.ceil( x + radius ), FOREST_MAP_SIZE - 1 ); u ++ ) {
+
+							if ( ( u + 0.5 - x ) ** 2 + ( v + 0.5 - z ) ** 2 <= radius * radius ) map[ v * FOREST_MAP_SIZE + u ] = 255;
+
+						}
+
+					}
+
+				}
+
+				const copy = map.slice();
+
+				for ( let v = 1; v < FOREST_MAP_SIZE - 1; v ++ ) {
+
+					for ( let u = 1; u < FOREST_MAP_SIZE - 1; u ++ ) {
+
+						let sum = 0;
+
+						for ( let dv = - 1; dv <= 1; dv ++ ) for ( let du = - 1; du <= 1; du ++ ) sum += copy[ ( v + dv ) * FOREST_MAP_SIZE + u + du ];
+
+						map[ v * FOREST_MAP_SIZE + u ] = sum / 9;
+
+					}
+
+				}
+
+				forestMap.needsUpdate = true;
+				resetGrass();
+
+				console.log( `forest: ${ formatCount( forestInfo.trees ) } trees in ${ formatCount( discs.length / 3 ) } clumps and ${ blocks.length } blocks, a cell of ${ cell.toFixed( 1 ) } m, pools of ${ treePools[ 0 ].count } trees per species and ${ forests[ 0 ].count } clumps per variant` );
+
+			}
+
+			// the most clumps of a variant in the blocks within the largest distance of the tufts: the camera sampled every
+			// quarter of a block over the terrain, the blocks taken by their distance like the LOD objects. The pool doesn't
+			// change with the distance, the pipelines keep their batches
+
+			const MAX_TUFT_DISTANCE = 3000;
+
+			function poolCapacity() {
+
+				const step = BLOCK_SIZE / 4;
+				const reach = Math.max( parameters.tuftDistance, MAX_TUFT_DISTANCE );
+				const half = TERRAIN_SIZE / 2;
+				const counts = blocks.map( ( block ) => block.userData.matrices.map( ( list ) => list.length / 16 ) );
+
+				let capacity = 0;
+
+				for ( let z = - half; z <= half; z += step ) {
+
+					for ( let x = - half; x <= half; x += step ) {
+
+						const sums = clumps.map( () => 0 );
+
+						for ( let b = 0; b < blocks.length; b ++ ) {
+
+							const p = blocks[ b ].position;
+
+							if ( ( p.x - x ) ** 2 + ( p.z - z ) ** 2 < reach * reach ) for ( let v = 0; v < sums.length; v ++ ) sums[ v ] += counts[ b ][ v ];
+
+						}
+
+						capacity = Math.max( capacity, ...sums );
+
+					}
+
+				}
+
+				return Math.ceil( capacity * 1.1 / 64 ) * 64;
+
+			}
+
+			// the trees near the camera: the single trees within the distance of the clumps, each drawn by its meshes and the
+			// impostor of its species, and beyond it the clumps, drawn by the impostor of the clump. Instanced meshes of a fixed
+			// count, so the pipelines keep their batches: the instances which are not used wait far under the terrain, culled
+			// by the pipelines. The single trees of a species are at most the trees of the cells of the clumps within the
+			// largest distance, all of them where a stand of the species covers it. The ferns under the nearest trees likewise
+
+			const HIDDEN_MATRIX = new THREE.Matrix4().makeTranslation( 0, - 1e6, 0 ).toArray();
+			const MAX_CLUMP_DISTANCE = 600;
+			const MAX_FERN_DISTANCE = 200;
+			const POOL_MARGIN = CLUMP_RADIUS * 2; // the crowns of the clumps beyond the band of the crossfade, which is per fragment
+			const POOL_SLACK = 4; // metres past a distance before a clump leaves the pool again, so it doesn't come and go at the edge
+
+			// a stack of the free slots of a pool
+			const createSlots = ( count ) => ( { free: Int32Array.from( { length: count }, ( v, i ) => count - 1 - i ), size: count } );
+
+			function createPool() {
+
+				for ( const mesh of [ ...forests, ...treePools, ...fernPools ] ) {
+
+					scene.remove( mesh );
+					mesh.dispose();
+
+				}
+
+				forests = [];
+
+				const createMesh = ( geometry, material, capacity ) => {
+
+					const mesh = new THREE.InstancedMesh( geometry, material, capacity );
+					mesh.castShadow = true;
+					mesh.receiveShadow = true;
+					mesh.frustumCulled = false;
+					mesh.instanceColor = new THREE.InstancedBufferAttribute( new Float32Array( capacity * 3 ), 3 );
+
+					for ( let i = 0; i < capacity; i ++ ) mesh.instanceMatrix.array.set( HIDDEN_MATRIX, i * 16 );
+
+					scene.add( mesh );
+
+					return mesh;
+
+				};
+
+				const capacity = poolCapacity();
+
+				for ( const clump of clumps ) {
+
+					const mesh = createMesh( clump.geometry, clump.materials, capacity );
+					mesh.userData.clump = clump;
+					forests.push( mesh );
+
+				}
+
+				// the trees in chunks of CLUMP_TREES slots, one per clump, in the pool of the species of the clump. The ferns
+				// in chunks of CLUMP_FERNS slots, one per clump in the pool of each species of fern
+
+				const chunks = ( reach ) => Math.ceil( Math.PI * ( reach / forestCell + 1 ) ** 2 );
+				const treeChunks = chunks( MAX_CLUMP_DISTANCE + POOL_MARGIN + POOL_SLACK );
+				const fernChunks = chunks( MAX_FERN_DISTANCE + POOL_SLACK );
+
+				treePools = treeKinds.map( ( kind ) => createMesh( kind.geometry, kind.materials, Math.ceil( treeChunks * CLUMP_TREES / 64 ) * 64 ) );
+
+				fernPools = fernKinds.map( ( kind ) => {
+
+					const mesh = createMesh( kind.geometry, kind.materials, Math.ceil( fernChunks * CLUMP_FERNS / 64 ) * 64 );
+					mesh.castShadow = false; // too small for the cascades
+					mesh.visible = parameters.undergrowth;
+
+					return mesh;
+
+				} );
+
+				clumpSlots = forests.map( ( mesh ) => createSlots( mesh.count ) );
+				treeSlots = treePools.map( ( mesh ) => createSlots( Math.floor( mesh.count / CLUMP_TREES ) ) );
+				fernSlots = createSlots( Math.floor( fernPools[ 0 ].count / CLUMP_FERNS ) );
+
+				for ( const block of blocks ) {
+
+					const data = block.userData;
+
+					data.inPool = false;
+					data.near = false;
+					data.clumpSlot = data.matrices.map( ( list ) => new Int32Array( list.length / 16 ).fill( - 1 ) );
+					data.treeSlot = data.matrices.map( ( list ) => new Int32Array( list.length / 16 ).fill( - 1 ) );
+					data.fernSlot = data.matrices.map( ( list ) => new Int32Array( list.length / 16 ).fill( - 1 ) );
+
+				}
+
+				poolDirty = true;
+				updatePool();
+				updateImpostors();
+
+			}
+
+			// the pools hold the clumps of the blocks within the distance of the tufts, the blocks whose far level the LOD
+			// objects don't draw, the trees of the clumps near the camera and the ferns of the nearest. Each clump, each group
+			// of trees and of ferns keeps its slots while it is in a pool: every frame only the few which come in or go out
+			// are written, the pipelines upload these slots alone. The trunks of these blocks are the ones the player
+			// collides with
+
+			const _clump = new THREE.Matrix4();
+			const _tree = new THREE.Matrix4();
+			const _position = new THREE.Vector3();
+			const _quaternion = new THREE.Quaternion();
+			const _scale = new THREE.Vector3();
+			const _up = new THREE.Vector3( 0, 1, 0 );
+
+			function addRange( attribute, start, count ) {
+
+				const ranges = attribute.updateRanges;
+				const last = ranges[ ranges.length - 1 ];
+
+				if ( last !== undefined && last.start + last.count === start ) last.count += count;
+				else attribute.addUpdateRange( start, count );
+
+				attribute.needsUpdate = true;
+
+			}
+
+			function writeSlot( mesh, slot, matrix, matrixOffset, color, colorOffset, shade = 1 ) {
+
+				mesh.instanceMatrix.array.set( matrix.subarray( matrixOffset, matrixOffset + 16 ), slot * 16 );
+
+				for ( let k = 0; k < 3; k ++ ) mesh.instanceColor.array[ slot * 3 + k ] = color[ colorOffset + k ] * shade;
+
+				addRange( mesh.instanceMatrix, slot * 16, 16 );
+				addRange( mesh.instanceColor, slot * 3, 3 );
+
+			}
+
+			function hideSlot( mesh, slot ) {
+
+				mesh.instanceMatrix.array.set( HIDDEN_MATRIX, slot * 16 );
+				addRange( mesh.instanceMatrix, slot * 16, 16 );
+
+			}
+
+			function addClump( block, variant, c ) {
+
+				const slots = clumpSlots[ variant ];
+
+				if ( slots.size === 0 ) return;
+
+				const slot = slots.free[ -- slots.size ];
+				const data = block.userData;
+
+				data.clumpSlot[ variant ][ c ] = slot;
+				writeSlot( forests[ variant ], slot, data.matrices[ variant ], c * 16, data.colors[ variant ], c * 3 );
+
+			}
+
+			function removeClump( block, variant, c ) {
+
+				const slots = clumpSlots[ variant ];
+				const data = block.userData;
+				const slot = data.clumpSlot[ variant ][ c ];
+
+				hideSlot( forests[ variant ], slot );
+				slots.free[ slots.size ++ ] = slot;
+				data.clumpSlot[ variant ][ c ] = - 1;
+
+			}
+
+			// the trees of the clump, each a little brighter or darker like in the geometry of the clump
+
+			function addTrees( block, variant, c ) {
+
+				const { locals, trees, species } = clumps[ variant ];
+				const slots = treeSlots[ species ], pool = treePools[ species ];
+
+				if ( slots.size === 0 ) return;
+
+				const chunk = slots.free[ -- slots.size ];
+				const data = block.userData;
+
+				data.treeSlot[ variant ][ c ] = chunk;
+				_clump.fromArray( data.matrices[ variant ], c * 16 );
+
+				for ( let t = 0; t < trees.length; t ++ ) {
+
+					const slot = chunk * CLUMP_TREES + t;
+
+					_tree.fromArray( locals, t * 16 ).premultiply( _clump ).toArray( pool.instanceMatrix.array, slot * 16 );
+
+					for ( let k = 0; k < 3; k ++ ) pool.instanceColor.array[ slot * 3 + k ] = data.colors[ variant ][ c * 3 + k ] * ( 0.85 + 0.3 * trees[ t ].shade );
+
+				}
+
+				addRange( pool.instanceMatrix, chunk * CLUMP_TREES * 16, trees.length * 16 );
+				addRange( pool.instanceColor, chunk * CLUMP_TREES * 3, trees.length * 3 );
+
+			}
+
+			function removeTrees( block, variant, c ) {
+
+				const { trees, species } = clumps[ variant ];
+				const slots = treeSlots[ species ], pool = treePools[ species ];
+				const data = block.userData;
+				const chunk = data.treeSlot[ variant ][ c ];
+
+				for ( let t = 0; t < trees.length; t ++ ) pool.instanceMatrix.array.set( HIDDEN_MATRIX, ( chunk * CLUMP_TREES + t ) * 16 );
+
+				addRange( pool.instanceMatrix, chunk * CLUMP_TREES * 16, trees.length * 16 );
+
+				slots.free[ slots.size ++ ] = chunk;
+				data.treeSlot[ variant ][ c ] = - 1;
+
+			}
+
+			// the ferns of the clump: on the ground under its trees ( the clump itself follows the slope, and is sunk where
+			// the ground curves away under a tree ), in the tone of the clump
+
+			function addFerns( block, variant, c ) {
+
+				if ( fernSlots.size === 0 ) return;
+
+				const chunk = fernSlots.free[ -- fernSlots.size ];
+				const data = block.userData;
+				const matrices = data.matrices[ variant ], colors = data.colors[ variant ];
+
+				data.fernSlot[ variant ][ c ] = chunk;
+				_clump.fromArray( matrices, c * 16 );
+
+				const size = Math.hypot( matrices[ c * 16 ], matrices[ c * 16 + 2 ] ); // the scale of the clump: the slope only shears it along y
+
+				for ( let k = 0; k < fernPools.length; k ++ ) {
+
+					const pool = fernPools[ k ], ferns = clumps[ variant ].ferns[ k ];
+					const count = ferns.length / 4;
+
+					for ( let f = 0; f < count; f ++ ) {
+
+						const slot = chunk * CLUMP_FERNS + f;
+
+						_position.set( ferns[ f * 4 ], 0, ferns[ f * 4 + 1 ] ).applyMatrix4( _clump );
+						_position.y = terrain.sampleHeight( _position.x, _position.z ) - 0.05;
+						_quaternion.setFromAxisAngle( _up, ferns[ f * 4 + 2 ] );
+						_tree.compose( _position, _quaternion, _scale.setScalar( ferns[ f * 4 + 3 ] * size ) ).toArray( pool.instanceMatrix.array, slot * 16 );
+
+						for ( let i = 0; i < 3; i ++ ) pool.instanceColor.array[ slot * 3 + i ] = colors[ c * 3 + i ];
+
+					}
+
+					if ( count > 0 ) {
+
+						addRange( pool.instanceMatrix, chunk * CLUMP_FERNS * 16, count * 16 );
+						addRange( pool.instanceColor, chunk * CLUMP_FERNS * 3, count * 3 );
+
+					}
+
+				}
+
+			}
+
+			function removeFerns( block, variant, c ) {
+
+				const data = block.userData;
+				const chunk = data.fernSlot[ variant ][ c ];
+
+				for ( let k = 0; k < fernPools.length; k ++ ) {
+
+					const pool = fernPools[ k ];
+					const count = clumps[ variant ].ferns[ k ].length / 4;
+
+					for ( let f = 0; f < count; f ++ ) pool.instanceMatrix.array.set( HIDDEN_MATRIX, ( chunk * CLUMP_FERNS + f ) * 16 );
+
+					if ( count > 0 ) addRange( pool.instanceMatrix, chunk * CLUMP_FERNS * 16, count * 16 );
+
+				}
+
+				fernSlots.free[ fernSlots.size ++ ] = chunk;
+				data.fernSlot[ variant ][ c ] = - 1;
+
+			}
+
+			function releaseBlock( block ) {
+
+				const data = block.userData;
+
+				for ( let variant = 0; variant < forests.length; variant ++ ) {
+
+					for ( let c = 0; c < data.clumpSlot[ variant ].length; c ++ ) {
+
+						if ( data.clumpSlot[ variant ][ c ] !== - 1 ) removeClump( block, variant, c );
+						if ( data.treeSlot[ variant ][ c ] !== - 1 ) removeTrees( block, variant, c );
+						if ( data.fernSlot[ variant ][ c ] !== - 1 ) removeFerns( block, variant, c );
+
+					}
+
+				}
+
+				data.near = false;
+
+			}
+
+			function updatePool() {
+
+				// the ranges of the last frame were uploaded, or not needed by the meshlet pipelines which copy the instances
+
+				for ( const mesh of [ ...forests, ...treePools, ...fernPools ] ) {
+
+					mesh.instanceMatrix.clearUpdateRanges();
+					mesh.instanceColor.clearUpdateRanges();
+
+				}
+
+				const near = Math.min( parameters.clumpDistance, MAX_CLUMP_DISTANCE );
+				// the standard pipeline draws the meshes of both, without the masks of their impostors: no band, no overlap
+				const band = clumpFade.value === 1;
+				const start = band ? near * ( 1 - parameters.clumpTransition ) : near;
+				const margin = band ? POOL_MARGIN : 0;
+				const slack = band ? POOL_SLACK : 0;
+
+				treeFadeStart.value = start;
+				treeFadeEnd.value = near;
+
+				// the ferns fade out over the last fifth of their distance, see createFernFade()
+				const fernEnd = parameters.undergrowth ? Math.min( parameters.fernDistance, MAX_FERN_DISTANCE ) : 0;
+
+				fernFadeStart.value = fernEnd * 0.8;
+				fernFadeEnd.value = fernEnd;
+
+				if ( poolDirty === true ) {
+
+					poolDirty = false;
+
+					for ( const block of blocks ) {
+
+						releaseBlock( block );
+						block.userData.near = block.userData.inPool;
+
+					}
+
+				}
+
+				const { x: cx, y: cy, z: cz } = camera.position;
+
+				for ( const block of blocks ) {
+
+					const data = block.userData;
+					const blockDistance = camera.position.distanceTo( block.position ) / camera.zoom;
+					const inPool = blockDistance < parameters.tuftDistance;
+
+					if ( inPool !== data.inPool ) {
+
+						data.inPool = inPool;
+
+						// the cells of the trunks of the block
+
+						for ( const key of data.cells ) trunks.delete( key );
+
+						data.cells.length = 0;
+
+						if ( inPool === false ) {
+
+							releaseBlock( block );
+							continue;
+
+						}
+
+						for ( let i = 0; i < data.trunks.length; i += 3 ) {
+
+							const key = Math.floor( data.trunks[ i ] / TRUNK_CELL ) + ',' + Math.floor( data.trunks[ i + 1 ] / TRUNK_CELL );
+
+							if ( trunks.has( key ) === false ) {
+
+								trunks.set( key, [] );
+								data.cells.push( key );
+
+							}
+
+							trunks.get( key ).push( data.trunks[ i ], data.trunks[ i + 1 ], data.trunks[ i + 2 ] );
+
+						}
+
+						data.near = true; // its clumps come in below
+
+					}
+
+					if ( inPool === false ) continue;
+
+					// the clumps of the blocks beyond the distance of the clumps are all in the pool, without trees: they are
+					// visited when the block comes in, and when it comes near or goes away
+
+					const isNear = blockDistance - BLOCK_SIZE <= Math.max( near + margin + slack, fernEnd + POOL_SLACK );
+
+					if ( isNear === false && data.near === false ) continue;
+
+					data.near = isNear;
+
+					for ( let variant = 0; variant < forests.length; variant ++ ) {
+
+						const list = data.matrices[ variant ];
+						const clumpSlot = data.clumpSlot[ variant ], treeSlot = data.treeSlot[ variant ], fernSlot = data.fernSlot[ variant ];
+
+						for ( let c = 0; c < clumpSlot.length; c ++ ) {
+
+							const distance = Math.hypot( list[ c * 16 + 12 ] - cx, list[ c * 16 + 13 ] - cy, list[ c * 16 + 14 ] - cz );
+
+							// the clumps from the start of the band and the trees up to its end: both in the band, crossfaded by
+							// their masks ( see createTreeFade() ). The ferns up to their distance
+
+							const clump = clumpSlot[ c ] !== - 1 ? distance >= start - margin - slack : distance >= start - margin;
+							const trees = treeSlot[ c ] !== - 1 ? distance < near + margin + slack : distance < near + margin;
+							const ferns = fernSlot[ c ] !== - 1 ? distance < fernEnd + POOL_SLACK : distance < fernEnd;
+
+							if ( clump !== ( clumpSlot[ c ] !== - 1 ) ) {
+
+								if ( clump ) addClump( block, variant, c );
+								else removeClump( block, variant, c );
+
+							}
+
+							if ( trees !== ( treeSlot[ c ] !== - 1 ) ) {
+
+								if ( trees ) addTrees( block, variant, c );
+								else removeTrees( block, variant, c );
+
+							}
+
+							if ( ferns !== ( fernSlot[ c ] !== - 1 ) ) {
+
+								if ( ferns ) addFerns( block, variant, c );
+								else removeFerns( block, variant, c );
+
+							}
+
+						}
+
+					}
+
+				}
+
+			}
+
+			// the statue of the meshlet examples, Lucy of 100k triangles, standing 3 m high, in weathered marble: lighter on
+			// the folds that face up, darker and greener down in the creases and toward the base
+
+			async function loadStatue() {
+
+				statueGeometry = await new PLYLoader().loadAsync( 'models/ply/binary/Lucy100k.ply' );
+				statueGeometry.computeVertexNormals();
+				statueGeometry.computeBoundingBox();
+
+				const box = statueGeometry.boundingBox;
+				const size = box.getSize( new THREE.Vector3() );
+
+				statueGeometry.translate( - ( box.min.x + box.max.x ) / 2, - box.min.y, - ( box.min.z + box.max.z ) / 2 );
+				statueGeometry.scale( 3 / size.y, 3 / size.y, 3 / size.y );
+				statueGeometry.computeBoundingBox();
+				statueGeometry.computeBoundingSphere();
+
+				const material = new THREE.MeshStandardNodeMaterial( { roughness: 0.6, metalness: 0 } );
+				const p = positionGeometry;
+				const veins = smoothstep( 0.55, 0.9, mx_noise_float( p.mul( vec3( 2.1, 0.7, 2.1 ) ) ).abs().oneMinus() );
+				const stains = smoothstep( - 0.2, 0.6, mx_noise_float( p.mul( 1.3 ).add( 5.1 ) ) );
+				const foot = smoothstep( 0.9, 0, p.y );
+
+				let stone = mix( color( 0xe4ded2 ), color( 0xb9b3a6 ), veins.mul( 0.6 ) );
+				stone = mix( stone, color( 0x6f735c ), stains.mul( 0.35 ).add( foot.mul( 0.4 ) ).clamp() );
+
+				material.colorNode = stone.mul( normalWorld.y.mul( 0.12 ).add( 0.94 ) );
+
+				const statue = new THREE.Mesh( statueGeometry, material );
+
+				statueImpostor = new ImpostorAtlas( statue );
+				statueImpostor.tileWidth = 96;
+				statueImpostor.screenRadius = parameters.impostorRadius;
+				statueImpostor.shadowScreenRadius = shadowTexels( parameters.shadowImpostorRadius );
+
+				statues = new THREE.InstancedMesh( statueGeometry, material, 1 );
+
+			}
+
+			// the statues scattered over the meadows around the start, each on a pedestal: on gentle grass, away from each
+			// other, a few near the camera. Turned at random, of a few sizes, in white, grey or sandy marble
+
+			function createStatues() {
+
+				const material = statues.material;
+
+				if ( statues.parent !== null ) {
+
+					scene.remove( statues, pedestals );
+					statues.dispose();
+					pedestals.dispose();
+
+				}
+
+				const count = parameters.statues;
+				const random = seededRandom( 101 );
+				const minY = terrain.minY, span = terrain.maxY - terrain.minY;
+				const half = TERRAIN_SIZE * 0.47;
+				const radius = Math.min( 120 * Math.sqrt( Math.max( count, 20 ) ), half );
+
+				// apart from each other: 18 m, less when there are many, checked in a grid of cells of that size
+				const spacing = Math.min( 18, 0.35 * Math.sqrt( ( 2 * radius ) ** 2 / Math.max( count, 1 ) ) );
+				const cells = new Map();
+				const cellOf = ( x, z ) => Math.floor( x / spacing ) + ',' + Math.floor( z / spacing );
+				const crowded = ( x, z ) => {
+
+					const cx = Math.floor( x / spacing ), cz = Math.floor( z / spacing );
+
+					for ( let j = cz - 1; j <= cz + 1; j ++ ) {
+
+						for ( let i = cx - 1; i <= cx + 1; i ++ ) {
+
+							for ( const [ px, pz ] of cells.get( i + ',' + j ) || [] ) if ( Math.hypot( px - x, pz - z ) < spacing ) return true;
+
+						}
+
+					}
+
+					return false;
+
+				};
+
+				const tints = [ new THREE.Color( 1, 1, 1 ), new THREE.Color( 0.82, 0.83, 0.85 ), new THREE.Color( 1.02, 0.9, 0.74 ), new THREE.Color( 0.68, 0.7, 0.66 ) ];
+
+				const matrix = new THREE.Matrix4();
+				const position = new THREE.Vector3();
+				const quaternion = new THREE.Quaternion();
+				const scale = new THREE.Vector3();
+				const up = new THREE.Vector3( 0, 1, 0 );
+				const tint = new THREE.Color();
+				const placed = [];
+
+				statues = new THREE.InstancedMesh( statueGeometry, material, Math.max( count, 1 ) );
+				statues.castShadow = statues.receiveShadow = true;
+
+				const pedestalGeometry = new THREE.BoxGeometry( 1.3, 1.8, 1.3 );
+				pedestalGeometry.translate( 0, 0.9, 0 );
+
+				const pedestalMaterial = new THREE.MeshStandardNodeMaterial( { roughness: 0.85, metalness: 0 } );
+				pedestalMaterial.colorNode = mix( color( 0x8d877b ), color( 0x5f5d52 ), smoothstep( - 0.4, 0.6, mx_noise_float( positionWorld.mul( 1.7 ) ) ) );
+
+				pedestals = new THREE.InstancedMesh( pedestalGeometry, pedestalMaterial, Math.max( count, 1 ) );
+				pedestals.castShadow = pedestals.receiveShadow = true;
+
+				plinths = new Map();
+
+				for ( let attempt = 0; placed.length < count && attempt < count * 60; attempt ++ ) {
+
+					// the first ones near the start
+					const reach = placed.length < Math.min( 6, count ) ? 25 + random() * 70 : Math.sqrt( random() ) * radius;
+					const angle = random() * Math.PI * 2;
+					const x = meadow.x + Math.cos( angle ) * reach, z = meadow.y + Math.sin( angle ) * reach;
+
+					if ( Math.abs( x ) > half || Math.abs( z ) > half ) continue;
+
+					const y = terrain.sampleHeight( x, z );
+
+					if ( terrain.sampleSlope( x, z ) < 0.85 || ( y - minY ) / span > 0.42 ) continue;
+					if ( crowded( x, z ) ) continue;
+
+					// the top of the pedestal above the highest corner, its foot sunk under the lowest one
+					let low = Infinity, high = - Infinity;
+
+					for ( const [ cx, cz ] of [[ - 0.65, - 0.65 ], [ 0.65, - 0.65 ], [ - 0.65, 0.65 ], [ 0.65, 0.65 ]] ) {
+
+						const h = terrain.sampleHeight( x + cx, z + cz );
+						low = Math.min( low, h );
+						high = Math.max( high, h );
+
+					}
+
+					const i = placed.length;
+					const size = 0.85 + random() * 0.45;
+					const pedestalHeight = high - low + 1.5 + 0.3; // above the grass
+
+					quaternion.setFromAxisAngle( up, random() * Math.PI * 2 );
+
+					position.set( x, low - 0.3, z );
+					scale.set( 1, pedestalHeight / 1.8, 1 );
+					pedestals.setMatrixAt( i, matrix.compose( position, quaternion, scale ) );
+
+					position.set( x, low - 0.3 + pedestalHeight, z );
+					scale.setScalar( size );
+					statues.setMatrixAt( i, matrix.compose( position, quaternion, scale ) );
+
+					tint.copy( tints[ Math.floor( random() * tints.length ) ] ).multiplyScalar( 0.9 + random() * 0.15 );
+					statues.setColorAt( i, tint );
+
+					placed.push( [ x, z ] );
+
+					const cell = cellOf( x, z );
+					if ( cells.has( cell ) === false ) cells.set( cell, [] );
+					cells.get( cell ).push( [ x, z ] );
+
+					const key = Math.floor( x / TRUNK_CELL ) + ',' + Math.floor( z / TRUNK_CELL );
+
+					if ( plinths.has( key ) === false ) plinths.set( key, [] );
+					plinths.get( key ).push( x, z, 0.85 );
+
+				}
+
+				statues.count = pedestals.count = placed.length;
+				statues.computeBoundingSphere();
+				pedestals.computeBoundingSphere();
+
+				if ( placed.length > 0 ) scene.add( statues, pedestals );
+
+				console.log( `statues: ${ placed.length } in ${ radius.toFixed( 0 ) } m` );
+
+				updateImpostors();
+
+			}
+
+			// the undergrowth of the glades: hazels at the edges of the groves and scattered on the meadows, fireweed in stands
+			// on the open ground, and rocks, more on the steeper ground, half buried. All instanced, drawn by the pipelines like
+			// the trees. The ferns under the trees come and go with the camera, see addFerns()
+
+			function createRockGeometry() {
+
+				let rock = new THREE.IcosahedronGeometry( 1, 5 );
+				rock.deleteAttribute( 'normal' );
+				rock.deleteAttribute( 'uv' );
+				rock = mergeVertices( rock );
+
+				const noise = new ImprovedNoise();
+				const position = rock.getAttribute( 'position' );
+				const vertex = new THREE.Vector3();
+
+				for ( let i = 0; i < position.count; i ++ ) {
+
+					vertex.fromBufferAttribute( position, i ).normalize();
+
+					const bumps = noise.noise( vertex.x * 1.6 + 3, vertex.y * 1.6, vertex.z * 1.6 ) * 0.4 + noise.noise( vertex.x * 4.3 + 9, vertex.y * 4.3, vertex.z * 4.3 ) * 0.12;
+
+					vertex.multiplyScalar( 1 + bumps );
+					vertex.y *= 0.68;
+					if ( vertex.y < - 0.25 ) vertex.y = - 0.25 + ( vertex.y + 0.25 ) * 0.3; // a flat base
+
+					position.setXYZ( i, vertex.x, vertex.y, vertex.z );
+
+				}
+
+				rock.computeVertexNormals();
+				rock.computeBoundingSphere();
+
+				return rock;
+
+			}
+
+			function createUndergrowth() {
+
+				for ( const mesh of [ shrubs, flowers, rocks ] ) {
+
+					if ( mesh === null ) continue;
+
+					scene.remove( mesh );
+					mesh.dispose();
+
+				}
+
+				const random = seededRandom( 77 );
+				const half = TERRAIN_SIZE * 0.47;
+				const noise = new ImprovedNoise();
+				const groves = ( x, z ) => THREE.MathUtils.smoothstep( noise.noise( x * 0.0045, z * 0.0045, 7.3 ), - 0.02, 0.22 );
+
+				const matrix = new THREE.Matrix4();
+				const position = new THREE.Vector3();
+				const quaternion = new THREE.Quaternion();
+				const scale = new THREE.Vector3();
+				const euler = new THREE.Euler();
+				const tint = new THREE.Color();
+
+				// hazels: most at the edges of the groves, some on the open meadows. Yellow-green, green, a few turning and
+				// blue-green ones
+
+				const shrubTints = [ new THREE.Color( 1.1, 1.05, 0.8 ), new THREE.Color( 1, 1, 0.95 ), new THREE.Color( 1.25, 1.0, 0.65 ), new THREE.Color( 0.88, 0.98, 1.02 ) ];
+
+				shrubs = new THREE.InstancedMesh( shrubKind.geometry, shrubKind.materials, SHRUBS );
+				shrubs.castShadow = shrubs.receiveShadow = true;
+
+				let shrubCount = 0;
+
+				for ( let attempt = 0; shrubCount < SHRUBS && attempt < SHRUBS * 20; attempt ++ ) {
+
+					const x = ( random() * 2 - 1 ) * half, z = ( random() * 2 - 1 ) * half;
+
+					if ( terrain.sampleSlope( x, z ) < 0.72 ) continue;
+
+					const grove = groves( x, z );
+					const edge = 1 - Math.abs( grove - 0.5 ) * 2;
+
+					if ( random() >= 0.3 + 0.7 * edge ) continue;
+
+					const size = 0.55 + random() * random() * 0.7;
+
+					position.set( x, terrain.sampleHeight( x, z ) - 0.1, z );
+					quaternion.setFromEuler( euler.set( 0, random() * Math.PI * 2, 0 ) );
+					scale.set( size * ( 0.8 + random() * 0.5 ), size, size * ( 0.8 + random() * 0.5 ) );
+					shrubs.setMatrixAt( shrubCount, matrix.compose( position, quaternion, scale ) );
+
+					tint.copy( shrubTints[ Math.floor( random() * shrubTints.length ) ] ).multiplyScalar( 0.85 + random() * 0.3 );
+					shrubs.setColorAt( shrubCount, tint );
+
+					shrubCount ++;
+
+				}
+
+				shrubs.count = shrubCount;
+				shrubs.computeBoundingSphere();
+				shrubs.visible = parameters.undergrowth;
+				scene.add( shrubs );
+
+				// fireweed: stands of a few dozen plants on the open ground along the edges of the groves, the first ones
+				// around the meadow where the camera starts
+
+				const stands = [];
+
+				for ( let i = 0; i < 6; i ++ ) {
+
+					const a = i * 1.1 + 0.4, r = 22 + random() * 30;
+
+					stands.push( meadow.x + Math.cos( a ) * r, meadow.y + Math.sin( a ) * r );
+
+				}
+
+				flowers = new THREE.InstancedMesh( flowerKind.geometry, flowerKind.materials, FLOWERS );
+				flowers.receiveShadow = true;
+
+				let flowerCount = 0;
+
+				for ( let attempt = 0; flowerCount < FLOWERS && attempt < FLOWERS; attempt ++ ) {
+
+					// the middle of the stand
+
+					let cx = stands[ attempt * 2 ], cz = stands[ attempt * 2 + 1 ];
+
+					if ( cx === undefined ) {
+
+						cx = ( random() * 2 - 1 ) * half;
+						cz = ( random() * 2 - 1 ) * half;
+
+						if ( terrain.sampleSlope( cx, cz ) < 0.8 || random() >= 1 - Math.abs( groves( cx, cz ) - 0.5 ) * 2 ) continue;
+
+					}
+
+					const radius = 3 + random() * 9;
+					const plants = Math.round( radius * radius * ( 0.5 + random() * 0.7 ) );
+
+					for ( let i = 0; i < plants && flowerCount < FLOWERS; i ++ ) {
+
+						const r = Math.sqrt( random() ) * radius, a = random() * Math.PI * 2;
+						const x = cx + Math.cos( a ) * r, z = cz + Math.sin( a ) * r;
+
+						if ( forestDensity( x, z ) > 0.3 ) continue; // not under the trees
+
+						position.set( x, terrain.sampleHeight( x, z ) - 0.03, z );
+						quaternion.setFromEuler( euler.set( 0, random() * Math.PI * 2, 0 ) );
+						flowers.setMatrixAt( flowerCount, matrix.compose( position, quaternion, scale.setScalar( 0.7 + random() * 0.6 ) ) );
+						flowers.setColorAt( flowerCount, tint.setScalar( 0.85 + random() * 0.3 ) );
+
+						flowerCount ++;
+
+					}
+
+				}
+
+				flowers.count = flowerCount;
+				flowers.computeBoundingSphere();
+				flowers.visible = parameters.undergrowth;
+				scene.add( flowers );
+
+				// rocks: grey and weathered, moss on their tops
+
+				if ( rockGeometry === null ) rockGeometry = createRockGeometry();
+
+				const rockMaterial = new THREE.MeshStandardNodeMaterial( { roughness: 0.92, metalness: 0 } );
+				const p = positionGeometry;
+				const grain = mx_noise_float( p.mul( 6 ) ).mul( 0.5 ).add( 0.5 );
+				const stone = mix( color( 0x77716a ), color( 0x9b958a ), grain ).mul( mx_noise_float( p.mul( 1.5 ).add( 3 ) ).mul( 0.15 ).add( 1 ) );
+				const moss = smoothstep( 0.5, 0.85, normalWorld.y.add( mx_noise_float( p.mul( 2.2 ) ).mul( 0.3 ) ) );
+
+				rockMaterial.colorNode = mix( stone, color( 0x45532a ), moss.mul( 0.75 ) );
+
+				const rockCapacity = Math.round( SHRUBS * 0.15 );
+
+				rocks = new THREE.InstancedMesh( rockGeometry, rockMaterial, rockCapacity );
+				rocks.castShadow = rocks.receiveShadow = true;
+
+				let rockCount = 0;
+
+				for ( let attempt = 0; rockCount < rockCapacity && attempt < rockCapacity * 20; attempt ++ ) {
+
+					const x = ( random() * 2 - 1 ) * half, z = ( random() * 2 - 1 ) * half;
+					const slope = terrain.sampleSlope( x, z );
+
+					if ( random() >= 0.35 + ( 1 - slope ) * 4 ) continue;
+
+					const size = 0.8 + random() * random() * 3.5;
+
+					quaternion.setFromEuler( euler.set( ( random() - 0.5 ) * 0.5, random() * Math.PI * 2, ( random() - 0.5 ) * 0.5 ) );
+					scale.set( size * ( 0.7 + random() * 0.6 ), size * ( 0.6 + random() * 0.5 ), size * ( 0.7 + random() * 0.6 ) );
+					position.set( x, terrain.sampleHeight( x, z ) - scale.y * 0.25, z );
+					rocks.setMatrixAt( rockCount, matrix.compose( position, quaternion, scale ) );
+
+					tint.setScalar( 0.8 + random() * 0.35 );
+					rocks.setColorAt( rockCount, tint );
+
+					rockCount ++;
+
+				}
+
+				rocks.count = rockCount;
+				rocks.computeBoundingSphere();
+				rocks.visible = parameters.undergrowth;
+				scene.add( rocks );
+
+				console.log( `undergrowth: ${ shrubs.count } hazels, ${ flowers.count } fireweed, ${ rocks.count } rocks` );
+
+				updateImpostors();
+
+			}
+
+			// the impostors of the meshes, and their radius. The forest has no option without impostors: half a million trees of
+			// meshes would take seconds per frame
+
+			// the thresholds of the shadow casters are in texels of a shadow map of 1024: a larger map sharpens the shadows, the
+			// casters keep their detail. In texels of the map itself, the trees would grow with it into many times the clusters
+
+			function shadowTexels( texels ) {
+
+				return texels * parameters.shadowMapSize / 1024;
+
+			}
+
+			function updateImpostors() {
+
+				for ( const name of [ 'Meshlet', 'Visibility Buffer' ] ) {
+
+					for ( const mesh of forests ) pipelines[ name ].setImpostor( mesh, mesh.userData.clump.impostor );
+
+					treePools.forEach( ( mesh, i ) => pipelines[ name ].setImpostor( mesh, treeKinds[ i ].impostor ) );
+					fernPools.forEach( ( mesh, i ) => pipelines[ name ].setImpostor( mesh, fernKinds[ i ].impostor ) );
+
+					if ( shrubs !== null ) pipelines[ name ].setImpostor( shrubs, shrubKind.impostor );
+					if ( flowers !== null ) pipelines[ name ].setImpostor( flowers, flowerKind.impostor );
+					if ( statues !== null ) pipelines[ name ].setImpostor( statues, statueImpostor );
+
+				}
+
+				// the clumps are far enough to be impostors only, their meshes would draw a dozen trees at the lowest level
+
+				for ( const clump of clumps ) {
+
+					clump.impostor.screenRadius = 1e5;
+					clump.impostor.shadowScreenRadius = shadowTexels( parameters.shadowImpostorRadius );
+
+				}
+
+				for ( const kind of treeKinds ) {
+
+					kind.impostor.screenRadius = parameters.treeImpostorRadius;
+					kind.impostor.shadowScreenRadius = shadowTexels( parameters.shadowImpostorRadius );
+
+				}
+
+				for ( const atlas of [ ...fernKinds.map( ( kind ) => kind.impostor ), shrubKind.impostor, flowerKind.impostor, statueImpostor ] ) {
+
+					if ( atlas === null || atlas === undefined ) continue;
+
+					atlas.screenRadius = parameters.impostorRadius;
+					atlas.shadowScreenRadius = shadowTexels( parameters.shadowImpostorRadius );
+
+				}
+
+			}
+
+			// the parent of the blocks: the meshlet pipelines capture them once in a static bundle group, with their levels selected
+			// on the GPU, without walking the thousand LOD objects every frame. The standard pipeline selects the levels on the
+			// CPU every frame, in a group
+
+			function setBlockGroup( captured ) {
+
+				if ( blockGroup !== null && ( blockGroup.isBundleGroup === true ) === captured ) return;
+
+				const group = captured === true ? new THREE.BundleGroup() : new THREE.Group();
+				group.matrixAutoUpdate = false;
+
+				if ( blockGroup !== null ) {
+
+					if ( blocks.length > 0 ) group.add( ...blocks );
+
+					scene.remove( blockGroup );
+
+				}
+
+				scene.add( group );
+				blockGroup = group;
+
+			}
+
+			async function prepare() {
+
+				renderer.setAnimationLoop( null );
+				status.textContent = 'Preparing the forest...';
+
+				try {
+
+					renderer.drawingPipeline = pipelines[ parameters.pipeline ];
+					setBlockGroup( renderer.drawingPipeline.isMeshletDrawingPipeline === true );
+					clumpFade.value = renderer.drawingPipeline.isMeshletDrawingPipeline === true ? 1 : 0;
+					poolDirty = true;
+					await renderer.compileAsync( scene, camera );
+					status.textContent = '';
+
+				} catch ( error ) {
+
+					status.textContent = error.message;
+					console.error( error );
+
+				} finally {
+
+					renderer.setAnimationLoop( animate );
+
+				}
+
+			}
+
+			function createGUI() {
+
+				const meshletPipelines = [ pipelines[ 'Meshlet' ], pipelines[ 'Visibility Buffer' ] ];
+				const gui = renderer.inspector.createParameters( 'Settings' );
+
+				if ( phone ) gui.close();
+
+				gui.add( parameters, 'pipeline', Object.keys( pipelines ) ).name( 'Pipeline' ).onChange( prepare );
+
+				gui.add( parameters, 'trees', Object.fromEntries( [ 0.25, 0.5, 1, 2 ].map( ( k ) => [ formatCount( TREES * k ), TREES * k ] ) ) ).name( 'Trees' ).onChange( () => {
+
+					createForest();
+					prepare();
+
+				} );
+
+				gui.add( parameters, 'statues', { 'None': 0, '2,000': 2000, '8,000': 8000, '16,000': 16000 } ).name( 'Statues' ).onChange( async () => {
+
+					if ( statueGeometry === undefined ) await loadStatue();
+
+					createStatues();
+					prepare();
+
+				} );
+
+				gui.add( parameters, 'hour', 6, 18, 0.1 ).name( 'Hour' ).onChange( updateSun );
+
+				gui.add( parameters, 'grading', [ 'Natural', ...Object.keys( grading.luts ), 'None' ] ).name( 'Color grading' ).onChange( updateGrading );
+				gui.add( parameters, 'gradingStrength', 0, 1, 0.05 ).name( 'Grading strength' ).onChange( updateGrading );
+
+				gui.add( parameters, 'walk' ).name( 'Walk' ).onChange( () => playerVelocity.set( 0, 0, 0 ) );
+
+				gui.add( parameters, 'leafTranslucency', 0, 2, 0.05 ).name( 'Leaf translucency' ).onChange( ( value ) => leafLight.value = value );
+
+				gui.add( parameters, 'grass' ).name( 'Grass' ).onChange( ( value ) => grass.visible = value );
+
+				gui.add( parameters, 'undergrowth' ).name( 'Undergrowth' ).onChange( ( value ) => {
+
+					for ( const mesh of [ shrubs, flowers, rocks, ...fernPools ] ) if ( mesh !== null ) mesh.visible = value;
+
+				} );
+
+
+				gui.add( parameters, 'lodThreshold', 1, 16, 0.5 ).name( 'LOD threshold (px)' ).onChange( ( value ) => {
+
+					for ( const pipeline of meshletPipelines ) pipeline.lodThreshold = value;
+
+				} );
+
+				gui.add( parameters, 'clumpDistance', 200, MAX_CLUMP_DISTANCE, 25 ).name( 'Clumps distance (m)' ).onChange( () => poolDirty = true );
+				gui.add( parameters, 'clumpTransition', 0, 0.5, 0.01 ).name( 'Clumps transition' ).onChange( () => poolDirty = true );
+				gui.add( parameters, 'fernDistance', 20, MAX_FERN_DISTANCE, 10 ).name( 'Ferns distance (m)' );
+				gui.add( parameters, 'tuftDistance', 600, MAX_TUFT_DISTANCE, 50 ).name( 'Tufts distance (m)' ).onChange( updateTufts );
+				gui.add( parameters, 'tuftTransition', 0, 0.5, 0.01 ).name( 'Tufts transition' ).onChange( updateTufts );
+				gui.add( parameters, 'treeImpostorRadius', 4, 512, 1 ).name( 'Tree impostor (px)' ).onChange( updateImpostors );
+				gui.add( parameters, 'impostorRadius', 4, 512, 1 ).name( 'Impostor radius (px)' ).onChange( updateImpostors );
+
+				gui.add( parameters, 'impostorTransition', 0, 1, 0.05 ).name( 'Impostor transition' ).onChange( value => {
+
+					for ( const pipeline of meshletPipelines ) pipeline.impostorTransition = value;
+
+				} );
+
+				gui.add( parameters, 'wind' ).name( 'Wind' ).onChange( () => {
+
+					updateWind();
+					prepare();
+
+				} );
+
+				gui.add( parameters, 'meshlets' ).name( 'Show meshlets' ).onChange( value => {
+
+					for ( const pipeline of meshletPipelines ) pipeline.debug = value;
+
+				} );
+
+				// the quality of the shadows on their own: the resolution and the reach of the cascades, coarser levels of detail
+				// and more impostors for the casters ( in shadow map texels, the larger the cheaper )
+
+				// the fog: the haze of the air, the mist of the valleys and the glow of the sun through it
+
+				const fogFolder = gui.addFolder( 'Fog' ).close();
+
+				fogFolder.add( parameters, 'fog' ).name( 'Enabled' ).onChange( updateFog );
+				fogFolder.add( parameters, 'haze', 0, 4, 0.05 ).name( 'Haze' ).onChange( updateFog );
+				fogFolder.add( parameters, 'mist', 0, 4, 0.05 ).name( 'Valley mist' ).onChange( updateFog );
+				fogFolder.add( parameters, 'mistHeight', 5, 150, 1 ).name( 'Mist height (m)' ).onChange( updateFog );
+				fogFolder.add( parameters, 'sunGlow', 0, 3, 0.05 ).name( 'Sun glow' ).onChange( updateFog );
+
+				const shadowFolder = gui.addFolder( 'Shadows' ).close();
+
+				shadowFolder.add( parameters, 'shadows' ).name( 'Enabled' ).onChange( ( value ) => {
+
+					// the lighting of every material changes: compiled again before the next frame
+					sunLight.castShadow = value;
+					prepare();
+
+				} );
+
+				shadowFolder.add( parameters, 'shadowMapSize', { '1024': 1024, '2048': 2048, '4096': 4096 } ).name( 'Map size' ).onChange( ( value ) => {
+
+					sunLight.shadow.mapSize.setScalar( value );
+					for ( const light of csm.lights ) light.shadow.mapSize.setScalar( value );
+
+					for ( const pipeline of meshletPipelines ) pipeline.shadowLodThreshold = shadowTexels( parameters.shadowLodThreshold );
+					updateImpostors();
+
+				} );
+
+				shadowFolder.add( parameters, 'shadowDistance', 250, 6000, 50 ).name( 'Distance (m)' ).onChange( ( value ) => {
+
+					csm.maxFar = value;
+					csm.updateFrustums();
+
+				} );
+
+				shadowFolder.add( parameters, 'shadowLodThreshold', 1, 64, 1 ).name( 'LOD threshold (texels)' ).onChange( ( value ) => {
+
+					for ( const pipeline of meshletPipelines ) pipeline.shadowLodThreshold = shadowTexels( value );
+
+				} );
+
+				shadowFolder.add( parameters, 'shadowImpostorRadius', 16, 128, 1 ).name( 'Impostor radius (texels)' ).onChange( updateImpostors );
+
+			}
+
+			// the sun of the hour ( ?hour=6..18 ): rising in the east, highest at noon, setting in the west, warmer and
+			// dimmer near the horizon. The cascades follow the direction of the light
+
+			function updateSun() {
+
+				const day = ( parameters.hour - 6 ) / 12; // 0 sunrise .. 1 sunset
+				const elevation = Math.max( Math.sin( day * Math.PI ) * 1.1, 0.03 );
+				const azimuth = Math.PI * ( 0.5 + day );
+
+				sunLight.position.set( Math.cos( azimuth ) * Math.cos( elevation ), Math.sin( elevation ), Math.sin( azimuth ) * Math.cos( elevation ) * - 0.6 ).normalize().multiplyScalar( 200 );
+
+				const transmittance = Math.sqrt( Math.sin( elevation ) );
+
+				// the sky: a deep blue in the day; with a low sun paler and warmer, more haze lit around the sun
+				const high = THREE.MathUtils.smoothstep( elevation, 0.15, 0.7 );
+
+				for ( const mesh of [ sky, skyEnvironment ] ) {
+
+					mesh.rayleigh.value = THREE.MathUtils.lerp( 0.9, 1.6, high );
+					mesh.mieCoefficient.value = THREE.MathUtils.lerp( 0.006, 0.0025, high );
+
+				}
+
+				skySaturation.value = THREE.MathUtils.lerp( 0.85, 1.2, high );
+				sunLight.color.set( 0xff8a3d ).lerp( new THREE.Color( 0xfff0d8 ), transmittance );
+				sunLight.intensity = 11 * transmittance + 0.3;
+
+				// the light scattered forward by the air, stronger and warmer when the sun is low
+				sunDirection.value.copy( sunLight.position ).normalize();
+				// near the horizon the sky already holds the glow of the sun, which the fog takes with the colour of the sky: the
+				// glow of its own fades out as the sun sets
+				sunGlow.value.copy( sunLight.color ).multiplyScalar( 2.6 * ( 1.4 - transmittance ) * THREE.MathUtils.smoothstep( elevation, 0.05, 0.3 ) );
+
+				// the eye adapts to the dimmer light of a low sun
+				renderer.toneMappingExposure = 0.62 * ( 1 + 0.75 * ( 1 - transmittance ) );
+
+				// the sky and its light
+
+				sky.sunPosition.value.copy( sunLight.position ).normalize();
+				skyEnvironment.sunPosition.value.copy( sky.sunPosition.value );
+
+				environmentTarget = pmremGenerator.fromScene( environmentScene, 0, 0.1, 100, { renderTarget: environmentTarget } );
+				scene.environment = environmentTarget.texture;
+
+			}
+
+			// the player of games_fps: its capsule on the heights of the terrain ( an octree of the terrain would take minutes
+			// to build ) and around the trunks of the trees
+
+			const _delta = new THREE.Vector3();
+			const _normal = new THREE.Vector3();
+
+			function placePlayer( x, ground, z ) {
+
+				playerCollider.start.set( x, ground + PLAYER_RADIUS, z );
+				playerCollider.end.set( x, ground + EYE_HEIGHT, z );
+				playerVelocity.set( 0, 0, 0 );
+
+				camera.position.copy( playerCollider.end );
+
+			}
+
+			function initControls() {
+
+				document.addEventListener( 'keydown', ( event ) => keyStates[ event.code ] = true );
+				document.addEventListener( 'keyup', ( event ) => keyStates[ event.code ] = false );
+
+				renderer.domElement.addEventListener( 'pointerdown', ( event ) => {
+
+					if ( event.pointerType === 'mouse' ) {
+
+						renderer.domElement.requestPointerLock();
+						return;
+
+					}
+
+					touches.set( event.pointerId, { x: event.clientX, y: event.clientY } );
+
+					if ( touches.size === 2 ) pinchDistance = getPinchDistance();
+
+					renderer.domElement.setPointerCapture( event.pointerId );
+
+				} );
+
+				renderer.domElement.addEventListener( 'pointermove', ( event ) => {
+
+					const touch = touches.get( event.pointerId );
+
+					if ( touch === undefined ) return;
+
+					if ( touches.size === 1 ) {
+
+						camera.rotation.y -= ( event.clientX - touch.x ) / 250;
+						camera.rotation.x = THREE.MathUtils.clamp( camera.rotation.x - ( event.clientY - touch.y ) / 250, - Math.PI / 2, Math.PI / 2 );
+
+					}
+
+					touch.x = event.clientX;
+					touch.y = event.clientY;
+
+					if ( touches.size === 2 ) {
+
+						// spreading the fingers pushes forward, pinching them pushes back: a push of 2 m/s per pixel floating,
+						// 0.3 walking, the damping of updatePlayer() turns it into a glide
+
+						const spread = getPinchDistance();
+
+						playerVelocity.add( getForwardVector().multiplyScalar( ( spread - pinchDistance ) * ( parameters.walk ? 0.3 : 2 ) ) );
+
+						pinchDistance = spread;
+
+					}
+
+				} );
+
+				const onPointerUp = ( event ) => {
+
+					touches.delete( event.pointerId );
+
+					if ( touches.size === 2 ) pinchDistance = getPinchDistance();
+
+				};
+
+				renderer.domElement.addEventListener( 'pointerup', onPointerUp );
+				renderer.domElement.addEventListener( 'pointercancel', onPointerUp );
+				renderer.domElement.style.touchAction = 'none';
+
+				document.body.addEventListener( 'mousemove', ( event ) => {
+
+					if ( document.pointerLockElement !== renderer.domElement ) return;
+
+					camera.rotation.y -= event.movementX / 500;
+					camera.rotation.x = THREE.MathUtils.clamp( camera.rotation.x - event.movementY / 500, - Math.PI / 2, Math.PI / 2 );
+
+				} );
+
+			}
+
+			function getPinchDistance() {
+
+				const [ a, b ] = touches.values();
+
+				return Math.hypot( a.x - b.x, a.y - b.y );
+
+			}
+
+			function getForwardVector() {
+
+				camera.getWorldDirection( playerDirection );
+				if ( parameters.walk ) playerDirection.y = 0;
+
+				return playerDirection.normalize();
+
+			}
+
+			function getSideVector() {
+
+				camera.getWorldDirection( playerDirection );
+				playerDirection.y = 0;
+
+				return playerDirection.normalize().cross( camera.up );
+
+			}
+
+			function controls( deltaTime ) {
+
+				const fly = parameters.walk === false;
+
+				// a little control in the air; about 4.5 m/s walking, twice running ( shift )
+				let speedDelta = deltaTime * ( fly ? 160 : playerOnFloor ? 18 : 6 );
+
+				if ( keyStates[ 'ShiftLeft' ] || keyStates[ 'ShiftRight' ] ) speedDelta *= fly ? 3 : 2;
+
+				if ( keyStates[ 'KeyW' ] || keyStates[ 'ArrowUp' ] ) playerVelocity.add( getForwardVector().multiplyScalar( speedDelta ) );
+				if ( keyStates[ 'KeyS' ] || keyStates[ 'ArrowDown' ] ) playerVelocity.add( getForwardVector().multiplyScalar( - speedDelta ) );
+				if ( keyStates[ 'KeyA' ] || keyStates[ 'ArrowLeft' ] ) playerVelocity.add( getSideVector().multiplyScalar( - speedDelta ) );
+				if ( keyStates[ 'KeyD' ] || keyStates[ 'ArrowRight' ] ) playerVelocity.add( getSideVector().multiplyScalar( speedDelta ) );
+
+				if ( fly ) {
+
+					if ( keyStates[ 'Space' ] ) playerVelocity.y += speedDelta;
+					if ( keyStates[ 'KeyC' ] ) playerVelocity.y -= speedDelta;
+
+				} else if ( playerOnFloor && keyStates[ 'Space' ] ) {
+
+					playerVelocity.y = 8;
+
+				}
+
+			}
+
+			function updatePlayer( deltaTime ) {
+
+				let damping = Math.exp( - 4 * deltaTime ) - 1;
+
+				if ( parameters.walk && playerOnFloor === false ) {
+
+					playerVelocity.y -= GRAVITY * deltaTime;
+
+					// small air resistance
+					damping *= 0.1;
+
+				}
+
+				playerVelocity.addScaledVector( playerVelocity, damping );
+
+				playerCollider.translate( _delta.copy( playerVelocity ).multiplyScalar( deltaTime ) );
+
+				playerCollisions();
+
+				camera.position.copy( playerCollider.end );
+
+			}
+
+			function playerCollisions() {
+
+				const { start, radius } = playerCollider;
+
+				// the ground: the lower sphere of the capsule on the heights. Walking down a slope keeps the feet on it, on
+				// the steep slopes the player slides
+
+				const ground = terrain.sampleHeight( start.x, start.z );
+				const gap = start.y - radius - ground;
+				const snap = parameters.walk && playerOnFloor && playerVelocity.y <= 0 ? 0.3 : 0;
+
+				playerOnFloor = false;
+
+				if ( gap < snap ) {
+
+					playerCollider.translate( _delta.set( 0, - gap, 0 ) );
+
+					const e = 0.5;
+					_normal.set( terrain.sampleHeight( start.x - e, start.z ) - terrain.sampleHeight( start.x + e, start.z ), 2 * e, terrain.sampleHeight( start.x, start.z - e ) - terrain.sampleHeight( start.x, start.z + e ) ).normalize();
+
+					playerOnFloor = parameters.walk && _normal.y > 0.6;
+
+					if ( playerOnFloor ) playerVelocity.y = Math.max( playerVelocity.y, 0 );
+					else playerVelocity.addScaledVector( _normal, - Math.min( _normal.dot( playerVelocity ), 0 ) );
+
+				}
+
+				// the trunks and the pedestals, when walking: circles around the axis of the capsule, below the crowns
+
+				if ( parameters.walk === false || start.y - ground > 6 ) return;
+
+				const cellX = Math.floor( start.x / TRUNK_CELL ), cellZ = Math.floor( start.z / TRUNK_CELL );
+
+				for ( let z = cellZ - 1; z <= cellZ + 1; z ++ ) {
+
+					for ( let x = cellX - 1; x <= cellX + 1; x ++ ) {
+
+						for ( const grid of [ trunks, plinths ] ) collideCircles( grid.get( x + ',' + z ) );
+
+					}
+
+				}
+
+			}
+
+			function collideCircles( list ) {
+
+				if ( list === undefined ) return;
+
+				const { start, radius } = playerCollider;
+
+				for ( let i = 0; i < list.length; i += 3 ) {
+
+					const dx = start.x - list[ i ], dz = start.z - list[ i + 1 ];
+					const distanceSq = dx * dx + dz * dz, min = list[ i + 2 ] + radius;
+
+					if ( distanceSq >= min * min || distanceSq < 1e-8 ) continue;
+
+					const d = Math.sqrt( distanceSq );
+
+					_normal.set( dx / d, 0, dz / d );
+					playerCollider.translate( _delta.copy( _normal ).multiplyScalar( min - d ) );
+					playerVelocity.addScaledVector( _normal, - Math.min( _normal.dot( playerVelocity ), 0 ) );
+
+				}
+
+			}
+
+			// the color grading, after the tone mapping: 'Natural' is a soft grade of its own ( cool shadows and warm
+			// highlights, a gentle contrast curve, a little vibrance and a vignette ), the others are the LUTs of examples/luts
+			// applied over it at the grading strength
+
+			async function setupGrading() {
+
+				const files = { 'Cinematic': 'Presetpro-Cinematic.3dl', 'Bourbon': 'Bourbon 64.CUBE', 'Clayton': 'Clayton 33.CUBE', 'Remy': 'Remy 24.CUBE' };
+				const luts = {};
+
+				await Promise.all( Object.entries( files ).map( async ( [ name, file ] ) => {
+
+					const loader = file.endsWith( '.3dl' ) ? new LUT3dlLoader() : new LUTCubeLoader();
+					luts[ name ] = ( await loader.loadAsync( 'luts/' + file ) ).texture3D;
+
+				} ) );
+
+				const amount = uniform( 1 ); // the strength of the own grade
+				const lutIntensity = uniform( 0 );
+
+				renderPipeline = new THREE.RenderPipeline( renderer );
+				renderPipeline.outputColorTransform = false; // the grade works on the tone mapped colors
+
+				const display = renderOutput( pass( scene, camera ) );
+
+				const graded = Fn( () => {
+
+					const color = display.rgb.toVar();
+
+					// split toning: the shadows a little cooler, the highlights warmer
+					const tone = mix( vec3( - 0.012, 0.004, 0.022 ), vec3( 0.024, 0.01, - 0.02 ), smoothstep( 0.15, 0.75, luminance( color ) ) );
+					color.addAssign( tone.mul( amount ) );
+
+					// a gentle S curve and a little vibrance
+					color.assign( mix( color, color.mul( color ).mul( color.mul( - 2 ).add( 3 ) ), amount.mul( 0.22 ) ).clamp() );
+					color.assign( vibrance( color, amount.mul( 0.22 ) ) );
+
+					// the vignette
+					const corner = length( screenUV.sub( 0.5 ).mul( vec2( 1, 0.75 ) ) );
+					color.mulAssign( mix( 1, smoothstep( 0.75, 0.3, corner ).mul( 0.22 ).add( 0.78 ), amount ) );
+
+					return vec4( color, display.a );
+
+				} )();
+
+				const first = Object.values( luts )[ 0 ];
+				const lut = lut3D( graded, texture3D( first ), first.image.width, lutIntensity );
+
+				renderPipeline.outputNode = lut;
+
+				grading = { luts, amount, lutIntensity, lut };
+				updateGrading();
+
+			}
+
+			function updateGrading() {
+
+				const { luts, amount, lutIntensity, lut } = grading;
+				const name = parameters.grading;
+				const strength = parameters.gradingStrength;
+
+				amount.value = name === 'None' ? 0 : strength;
+				lutIntensity.value = luts[ name ] !== undefined ? strength : 0;
+
+				if ( luts[ name ] !== undefined ) {
+
+					lut.lutNode.value = luts[ name ];
+					lut.size.value = luts[ name ].image.width;
+
+				}
+
+			}
+
+			function updateFog() {
+
+				fogAmount.value = parameters.fog ? 1 : 0;
+				hazeDensity.value = 0.00018 * parameters.haze;
+				mistDensity.value = 0.0018 * parameters.mist;
+				mistHeight.value = parameters.mistHeight;
+				glowStrength.value = parameters.sunGlow;
+
+			}
+
+			function onWindowResize() {
+
+				camera.aspect = window.innerWidth / window.innerHeight;
+				camera.updateProjectionMatrix();
+
+				csm.updateFrustums();
+
+				renderer.setSize( window.innerWidth, window.innerHeight );
+
+			}
+
+			function formatCount( value ) {
+
+				if ( value >= 1e9 ) return ( value / 1e9 ).toFixed( 1 ) + 'B';
+				if ( value >= 1e6 ) return ( value / 1e6 ).toFixed( 1 ) + 'M';
+				if ( value >= 1e3 ) return ( value / 1e3 ).toFixed( 0 ) + 'k';
+
+				return value.toString();
+
+			}
+
+			function animate( time ) {
+
+				timer.update( time );
+
+				const deltaTime = Math.min( 0.05, timer.getDelta() ) / STEPS_PER_FRAME;
+
+				for ( let i = 0; i < STEPS_PER_FRAME; i ++ ) {
+
+					controls( deltaTime );
+					updatePlayer( deltaTime );
+
+				}
+
+				sky.position.copy( camera.position );
+				updateGrass( camera.position );
+				grassCenter.value.copy( camera.position );
+				updatePool();
+
+				renderPipeline.render();
+
+				let text = `${ formatCount( forestInfo.trees ) } trees, ${ formatCount( forestInfo.triangles ) } triangles`;
+
+				if ( renderer.drawingPipeline !== pipelines[ 'Standard (slow)' ] ) {
+
+					const info = renderer.drawingPipeline.info;
+
+					text += ` | ${ formatCount( info.triangles ) } drawn in ${ formatCount( info.clusters ) } clusters, ${ formatCount( info.impostors ) } impostors`;
+
+				}
+
+				stats.textContent = text;
+
+			}
+
+		</script>
+	</body>
+</html>

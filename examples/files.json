@@ -417,6 +417,7 @@
 		"webgpu_meshlets_city",
 		"webgpu_meshlets_ibl",
 		"webgpu_meshlets_impostors",
+		"webgpu_meshlets_impostors_dense",
 		"webgpu_meshlets_instanced",
 		"webgpu_meshlets_materials",
 		"webgpu_meshlets_meshes",

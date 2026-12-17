@@ -25,7 +25,7 @@ import {
 } from 'three/webgpu';
 
 import {
-	Fn, If, atan, cameraPosition, cameraProjectionMatrix, cameraViewMatrix, clamp, cross, dFdx, dFdy, diffuseColor, dot, float, floor, fract, int,
+	Fn, If, atan, cameraPosition, cameraProjectionMatrix, cameraViewMatrix, clamp, cross, dFdx, dFdy, diffuseColor, float, floor, fract, int,
 	ivec2, length, max, min, mix, mod, modelWorldMatrixInverse, mrt, normalLocal, normalWorld, normalize, positionPrevious, screenCoordinate, select,
 	smoothstep, step, texture, textureLoad, transformNormalToView, uniform, uniformArray, varyingProperty, vec2, vec3, vec4, vertexIndex
 } from 'three/tsl';
@@ -467,68 +467,91 @@ class ImpostorAtlas {
 		const quad = varyingProperty( 'vec2', 'vImpostorUv' );
 		const grid = vec2( this.azimuths, rows );
 
-		// one elevation row per pixel, the nearer of the two rows is more likely
-
-		const pixel = floor( screenCoordinate.xy ).add( vec2( 23, 47 ) );
-		const noise = fract( fract( dot( pixel, vec2( 0.06711056, 0.00583715 ) ) ).mul( 52.9829189 ) );
-		const row = min( floor( tile.z ).add( step( noise, fract( tile.z ) ) ), rows - 1 );
-
 		// the index of the view, rounded: the interpolation of the varying can return 6.9999 for 7, and the next view
 		// would be the eighth column, past the views, instead of the first
 
 		const view = floor( tile.x.add( 0.5 ) );
-
-		// the height in the view of the row: the height on the quad above the anchor, at the size of the view in the
-		// world ( see _getRowAnchors() ). The views are stored from the top, the first row of texels of a view is its top,
-		// the quad covers the views of two rows and outside of a view nothing is seen
+		const nextView = mod( view.add( 1 ), this.azimuths );
 
 		const { halfHeights, anchors, tileSize } = this._getFrame();
-
-		const halfHeight = halfHeights.element( int( row ) );
-		const height = tile.w.sub( anchors.element( int( row ) ) );
-		const y = float( 0.5 ).sub( height.div( halfHeight.mul( 2 ) ) );
-		const inside = step( 0, y ).mul( step( y, 1 ) );
 
 		// the texels at the borders of a view, half a texel inside
 
 		const border = vec2( 0.5 ).div( tileSize );
-		const inView = clamp( vec2( quad.x, y ), border, vec2( 1 ).sub( border ) );
-		const uvA = vec2( view, row ).add( inView ).div( grid );
-		const uvB = vec2( mod( view.add( 1 ), this.azimuths ), row ).add( inView ).div( grid );
-
-		// the derivatives in the view, the views change between neighbor fragments
-
-		const toView = vec2( 1, float( - 0.5 ).div( halfHeight ) ).div( grid );
-		const gx = vec2( dFdx( quad.x ), dFdx( tile.w ) ).mul( toView );
-		const gy = vec2( dFdy( quad.x ), dFdy( tile.w ) ).mul( toView );
 
 		const albedoMap = this._getMap( 'albedo' );
+		const map = name === 'albedo' ? null : this._getMap( name );
 
-		const albedoA = albedoMap.sample( uvA ).grad( gx, gy );
-		const albedoB = albedoMap.sample( uvB ).grad( gx, gy );
-		const alphaA = albedoA.a.mul( inside ), alphaB = albedoB.a.mul( inside );
+		// the two views nearest to the azimuth of the camera in a row of views
 
+		const sampleRow = ( row ) => {
+
+			// the height in the view of the row: the height on the quad above the anchor, at the size of the view in the
+			// world ( see _getRowAnchors() ). The views are stored from the top, the first row of texels of a view is its
+			// top, the quad covers the views of two rows and outside of a view nothing is seen
+
+			const halfHeight = halfHeights.element( int( row ) );
+			const height = tile.w.sub( anchors.element( int( row ) ) );
+			const y = float( 0.5 ).sub( height.div( halfHeight.mul( 2 ) ) );
+			const inside = step( 0, y ).mul( step( y, 1 ) );
+
+			const inView = clamp( vec2( quad.x, y ), border, vec2( 1 ).sub( border ) );
+			const uvA = vec2( view, row ).add( inView ).div( grid );
+			const uvB = vec2( nextView, row ).add( inView ).div( grid );
+
+			// the derivatives in the view, the views change between neighbor fragments
+
+			const toView = vec2( 1, float( - 0.5 ).div( halfHeight ) ).div( grid );
+			const gx = vec2( dFdx( quad.x ), dFdx( tile.w ) ).mul( toView );
+			const gy = vec2( dFdy( quad.x ), dFdy( tile.w ) ).mul( toView );
+
+			const albedoA = albedoMap.sample( uvA ).grad( gx, gy );
+			const albedoB = albedoMap.sample( uvB ).grad( gx, gy );
+
+			return {
+				albedoA, albedoB,
+				alphaA: albedoA.a.mul( inside ), alphaB: albedoB.a.mul( inside ),
+				valueA: map !== null ? map.sample( uvA ).grad( gx, gy ) : null,
+				valueB: map !== null ? map.sample( uvB ).grad( gx, gy ) : null
+			};
+
+		};
+
+		// the views of the two nearest elevation rows and the two nearest azimuths, weighted by their coverage. Dithering
+		// between the rows would show a pattern where the impostors are large on the screen
+
+		const rowA = min( floor( tile.z ), rows - 1 );
+		const rowB = min( rowA.add( 1 ), rows - 1 );
+		const rowBlend = fract( tile.z );
 		const blend = tile.y;
-		const weightA = alphaA.mul( float( 1 ).sub( blend ) );
-		const weightB = alphaB.mul( blend );
-		const sum = max( weightA.add( weightB ), 1e-4 );
+
+		const lower = sampleRow( rowA );
+		const upper = sampleRow( rowB );
+
+		const weights = [
+			lower.alphaA.mul( float( 1 ).sub( blend ) ).mul( float( 1 ).sub( rowBlend ) ),
+			lower.alphaB.mul( blend ).mul( float( 1 ).sub( rowBlend ) ),
+			upper.alphaA.mul( float( 1 ).sub( blend ) ).mul( rowBlend ),
+			upper.alphaB.mul( blend ).mul( rowBlend )
+		];
+
+		const coverage = weights[ 0 ].add( weights[ 1 ] ).add( weights[ 2 ] ).add( weights[ 3 ] );
+		const sum = max( coverage, 1e-4 );
+
+		const mixViews = ( a, b, c, d ) => a.mul( weights[ 0 ] ).add( b.mul( weights[ 1 ] ) ).add( c.mul( weights[ 2 ] ) ).add( d.mul( weights[ 3 ] ) ).div( sum );
 
 		if ( name === 'albedo' ) {
 
 			// the parts seen by one view only stay solid while the views blend
 
-			const color = albedoA.rgb.mul( weightA ).add( albedoB.rgb.mul( weightB ) ).div( sum );
+			const color = mixViews( lower.albedoA.rgb, lower.albedoB.rgb, upper.albedoA.rgb, upper.albedoB.rgb );
+			const solid = mix( max( lower.alphaA, lower.alphaB ), max( upper.alphaA, upper.alphaB ), rowBlend );
 
-			return vec4( color, mix( weightA.add( weightB ), max( alphaA, alphaB ), 0.5 ) );
+			return vec4( color, mix( coverage, solid, 0.5 ) );
 
 		}
 
-		const map = this._getMap( name );
-
-		const valueA = map.sample( uvA ).grad( gx, gy );
-		const valueB = map.sample( uvB ).grad( gx, gy );
-
-		return valueA.mul( weightA ).add( valueB.mul( weightB ) ).div( sum );
+		return mixViews( lower.valueA, lower.valueB, upper.valueA, upper.valueB );
 
 	}
 

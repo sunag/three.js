@@ -947,6 +947,15 @@ class VisibilityBufferDrawingPipeline extends MeshletDrawingPipeline {
 
 	}
 
+	_usesMvp( view ) {
+
+		// the software rasterizer of the main view reads the view projections of the world matrices, shadow passes and
+		// hardware views are drawn by the base pipeline
+
+		return this._shadowPass === false && view !== null && view.hardware === false;
+
+	}
+
 	updateView( record, width, height ) {
 
 		// shadow passes are drawn by the hardware rasterizer of the base pipeline
@@ -1055,7 +1064,7 @@ class VisibilityBufferDrawingPipeline extends MeshletDrawingPipeline {
 
 		const source = entry.source !== null ? entry.source.batch : null;
 
-		return new VisibilityBufferBatch( entry.clusters, entry.material, entry.receiveShadow, capacity, this.renderer, culling, { debug: this.debug, view, instanced: entry.instanced, source, queueBudget: entry.queueBudget, maxChunks: entry.maxChunks, pool: this._geometryPool, impostor: entry.impostor } );
+		return new VisibilityBufferBatch( entry.clusters, entry.material, entry.receiveShadow, capacity, this.renderer, culling, { debug: this.debug, view, instanced: entry.instanced, source, store: this._getInstanceStore( entry, capacity ), queueBudget: entry.queueBudget, maxChunks: entry.maxChunks, maxPairChunks: entry.maxPairChunks, pool: this._geometryPool, impostor: entry.impostor } );
 
 	}
 

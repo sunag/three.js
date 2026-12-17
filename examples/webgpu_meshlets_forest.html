@@ -1,0 +1,1073 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<title>three.js webgpu - meshlets forest</title>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
+		<meta property="og:title" content="three.js webgpu - meshlets forest">
+		<meta property="og:type" content="website">
+		<meta property="og:url" content="https://threejs.org/examples/webgpu_meshlets_forest.html">
+		<meta property="og:image" content="https://threejs.org/examples/screenshots/webgpu_meshlets_forest.jpg">
+		<link rel="icon" href="data:,">
+		<link type="text/css" rel="stylesheet" href="example.css">
+	</head>
+	<body>
+		<div id="info">
+			<a href="https://threejs.org/" target="_blank" rel="noopener" class="logo-link"></a>
+			<div class="title-wrapper">
+				<a href="https://threejs.org/" target="_blank" rel="noopener">three.js</a><span>Meshlets Forest</span>
+			</div>
+			<small>
+				A forested mountain of 40 km in the sea. The trees in three stages: meshes near the camera, an impostor per clump of trees farther away, one mesh per block of forest in the distance.<br />
+				<span id="stats"></span>
+			</small>
+		</div>
+
+		<script type="importmap">
+			{
+				"imports": {
+					"three": "../build/three.webgpu.js",
+					"three/webgpu": "../build/three.webgpu.js",
+					"three/tsl": "../build/three.tsl.js",
+					"three/addons/": "./jsm/"
+				}
+			}
+		</script>
+
+		<script type="module">
+
+			import * as THREE from 'three/webgpu';
+			import { abs, cameraPosition, color, distance, luminance, mix, mx_fractal_noise_vec3, mx_noise_float, normalWorld, normalize, positionWorld, pow, smoothstep, texture, time, transformNormalToView, uniform, uv, vec2, vec3, vec4 } from 'three/tsl';
+
+			import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+			import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
+			import { Inspector } from 'three/addons/inspector/Inspector.js';
+			import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
+			import { LoadingScreen } from 'three/addons/misc/LoadingScreen.js';
+			import { SkyMesh } from 'three/addons/objects/SkyMesh.js';
+			import { MeshletDrawingPipeline } from 'three/addons/pipelines/MeshletDrawingPipeline.js';
+			import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+			import { ImpostorAtlas } from 'three/addons/utils/ImpostorAtlas.js';
+
+			import WebGPU from 'three/addons/capabilities/WebGPU.js';
+
+			if ( WebGPU.isAvailable() === false ) {
+
+				document.body.appendChild( WebGPU.getErrorMessage() );
+
+				throw new Error( 'No WebGPU support' );
+
+			}
+
+			const params = new URLSearchParams( location.search );
+
+			const parameters = {
+				stages: false,
+				impostors: true,
+				impostorRadius: 40, // trees smaller than this on the screen, in pixels, are impostors
+				forestDistance: 2000 // blocks farther than this from the camera, in metres, are one mesh
+			};
+
+			// the mountain: 40 km across, 4.5 km high, in the sea. Its mesh is cut into tiles, so each one selects its level of
+			// detail by its own distance to the camera
+
+			const MOUNTAIN_SIZE = 40000;
+			const MOUNTAIN_HEIGHT = 4500;
+			const TILES = 16; // per side
+			const TILE_SEGMENTS = 96;
+			const SEGMENTS = TILES * TILE_SEGMENTS;
+			const SKIRT = 60; // metres: the edges of the tiles go down, no gap shows between tiles of different levels of detail
+			const TREELINE = 0.3; // the altitudes of the treeline and of the snow, fractions of the height of the mountain
+			const SNOWLINE = 0.5;
+
+			// metres per side of a block of forest. The pipeline prepares the clusters of each geometry while loading, fewer and
+			// larger blocks load faster. ?trees= sets the number of trees
+
+			const BLOCK_SIZE = 600;
+			const TREES = parseInt( params.get( 'trees' ) || '4000000' );
+
+			// the pine: its height and the radius of its crown in metres
+
+			const TREE_HEIGHT = 14;
+			const CROWN_RADIUS = 2.7;
+			const CROWN_BASE = 2.2; // the height of the lowest branches
+			const TRUNK_DEPTH = 3;
+
+			// the trees are instanced by clumps of a few pines: the pipeline culls and stores each instance in every pass,
+			// the view and each shadow cascade, a clump costs it as much as a single tree
+
+			const CLUMP_VARIANTS = 3;
+			const CLUMP_TREES = 14;
+			const CLUMP_RADIUS = 9;
+			const CLUMP_SPACING = 15; // the minimum distance between the centres of two clumps
+
+			// the colours of the trees, shared by the three stages: the needles from the shade inside the crown to the lit tips,
+			// and the tint of a tree, from warm to cool
+
+			const NEEDLES_DARK = new THREE.Color( 0x0a160b );
+			const NEEDLES_LIGHT = new THREE.Color( 0x41612b );
+			const BARK = new THREE.Color( 0x3b2a1c );
+			const TINT_WARM = new THREE.Color( 1.25, 1.1, 0.75 );
+			const TINT_COOL = new THREE.Color( 0.75, 0.9, 1 );
+
+			// the sun: in the afternoon, the slopes facing it lit and the others in the shade of the sky
+
+			const SUN_ELEVATION = 30;
+			const SUN_AZIMUTH = 215;
+
+			// the colours of the stages, see the Color stages option
+
+			const STAGE_COLORS = [ new THREE.Color( 1, 0.25, 0.2 ), new THREE.Color( 1, 0.85, 0.15 ), new THREE.Color( 0.2, 0.5, 1 ) ];
+
+			const stages = uniform( 0 );
+			const stage = ( base, index ) => mix( base, color( STAGE_COLORS[ index ] ).mul( luminance( base ).mul( 5 ).add( 0.05 ) ), stages );
+
+			const stats = document.getElementById( 'stats' );
+
+			let renderer, scene, camera, controls, pipeline, sky, world;
+
+			const atlases = []; // the impostors of the clumps
+
+			const blocks = []; // the LOD objects, one per block of forest
+			let treeCount = 0;
+
+			init();
+
+			async function init() {
+
+				// the objects of the pipeline take 128 bytes each in its buffers, the trees count twice ( as meshes and as
+				// impostors ): the limits of the adapter instead of the default 128 MB per binding
+
+				const adapter = await navigator.gpu.requestAdapter();
+				const requiredLimits = { maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize, maxBufferSize: adapter.limits.maxBufferSize };
+
+				// a reversed depth buffer keeps the precision from the trees at the camera to the far side of the mountain
+
+				renderer = new THREE.WebGPURenderer( { antialias: true, reversedDepthBuffer: true, requiredLimits } );
+				renderer.setPixelRatio( window.devicePixelRatio );
+				renderer.setSize( window.innerWidth, window.innerHeight );
+				renderer.toneMapping = THREE.ACESFilmicToneMapping;
+				renderer.toneMappingExposure = 0.7; // the physical sky is bright
+				renderer.shadowMap.enabled = true;
+				renderer.inspector = new Inspector();
+
+				const loadingScreen = new LoadingScreen( renderer );
+				loadingScreen.show();
+
+				document.body.appendChild( renderer.domElement );
+
+				await renderer.init();
+
+				const detailTexture = createDetailTexture();
+
+				// the levels of detail of the clusters and the impostors crossfade. The shadow casters take coarser levels of
+				// detail than the view, by the projected error in shadow map texels
+
+				pipeline = new MeshletDrawingPipeline( { lodThreshold: 2, lodTransition: 0.5, shadowLodThreshold: 4, occlusionCulling: false } );
+				renderer.drawingPipeline = pipeline;
+
+				scene = new THREE.Scene();
+
+				// a static bundle group is kept on the GPU by the pipeline: the mountain and the forest are captured once, not
+				// traversed every frame
+
+				world = new THREE.BundleGroup();
+				world.static = true;
+				scene.add( world );
+
+				createSky();
+				createMountain( detailTexture );
+				createForest();
+
+				// the camera starts above the trees of the block with the most trees, looking up toward the summit
+
+				const start = blocks.reduce( ( a, b ) => b.userData.trees > a.userData.trees ? b : a );
+				const away = new THREE.Vector3( start.position.x, 0, start.position.z ).normalize();
+
+				camera = new THREE.PerspectiveCamera( 50, window.innerWidth / window.innerHeight, 1, 1000000 );
+				camera.position.copy( start.position ).addScaledVector( away, 160 );
+				camera.position.y += 60;
+
+				controls = new OrbitControls( camera, renderer.domElement );
+				controls.target.copy( start.position );
+				controls.target.y += TREE_HEIGHT / 2;
+				controls.maxDistance = 150000;
+				controls.zoomSpeed = 2;
+				controls.update();
+
+				createGUI();
+
+				window.addEventListener( 'resize', onWindowResize );
+
+				// the pipeline builds the clusters of the geometries and bakes the impostor before the first frame
+
+				await renderer.compileAsync( scene, camera );
+
+				renderer.setAnimationLoop( animate );
+
+			}
+
+			// the sky: a physical sky with a few clouds around the camera, and a copy without the sun which lights the scene
+
+			function createSky() {
+
+				const sun = new THREE.Vector3().setFromSphericalCoords( 1, THREE.MathUtils.degToRad( 90 - SUN_ELEVATION ), THREE.MathUtils.degToRad( SUN_AZIMUTH ) );
+
+				sky = new SkyMesh();
+				sky.scale.setScalar( 400000 );
+				sky.sunPosition.value.copy( sun );
+				sky.mieCoefficient.value = 0.0075;
+				sky.cloudCoverage.value = 0.3;
+				scene.add( sky );
+
+				const skyEnvironment = new SkyMesh();
+				skyEnvironment.sunPosition.value.copy( sun );
+				skyEnvironment.mieCoefficient.value = 0.0075;
+				skyEnvironment.cloudCoverage.value = 0;
+				skyEnvironment.showSunDisc.value = 0;
+
+				const environmentScene = new THREE.Scene();
+				environmentScene.add( skyEnvironment );
+
+				const pmremGenerator = new THREE.PMREMGenerator( renderer );
+				scene.environment = pmremGenerator.fromScene( environmentScene ).texture;
+				scene.environmentIntensity = 0.45;
+
+				// the sun is the key light. Cascaded shadows follow the camera: sharp under the trees, the shadows of the ridges
+				// farther away
+
+				const light = new THREE.DirectionalLight( 0xffe8c8, 3.4 );
+				light.position.copy( sun ).multiplyScalar( 10000 );
+				light.castShadow = true;
+				light.shadow.mapSize.setScalar( 2048 );
+				light.shadow.bias = - 0.0003;
+				light.shadow.normalBias = 1.5;
+				light.shadow.camera.near = 1;
+				light.shadow.camera.far = 60000;
+
+				const csm = new CSMShadowNode( light, { cascades: 3, maxFar: 12000, mode: 'practical', lightMargin: 10000 } );
+				csm.fade = true;
+				light.shadow.shadowNode = csm;
+
+				scene.add( light );
+
+				// the haze of the air: the far slopes fade into the colour of the horizon
+
+				scene.fog = new THREE.FogExp2( 0xaec3d6, 1 / 160000 );
+
+			}
+
+			// a tileable noise baked once: a relief vector in rgb, a scalar noise in alpha. The materials of the mountain and of
+			// the sea sample it at several scales, instead of evaluating the noise for each pixel
+
+			const DETAIL_PERIOD = 8; // the features of the first octave across the texture
+
+			function createDetailTexture() {
+
+				const target = new THREE.RenderTarget( 1024, 1024, {
+					type: THREE.HalfFloatType,
+					wrapS: THREE.RepeatWrapping,
+					wrapT: THREE.RepeatWrapping,
+					minFilter: THREE.LinearMipmapLinearFilter,
+					generateMipmaps: true
+				} );
+
+				// the noise at the four corners of the tile, blended: the edges match, the weights are normalized so the
+				// contrast stays the same in the middle
+
+				const t = uv();
+				const p = t.mul( DETAIL_PERIOD );
+
+				const seamless = ( noise ) => {
+
+					const a = noise( p ), b = noise( p.sub( vec2( DETAIL_PERIOD, 0 ) ) );
+					const c = noise( p.sub( vec2( 0, DETAIL_PERIOD ) ) ), d = noise( p.sub( vec2( DETAIL_PERIOD, DETAIL_PERIOD ) ) );
+					const norm = t.mul( t ).add( t.oneMinus().mul( t.oneMinus() ) ).sqrt();
+
+					return mix( mix( a, b, t.x ), mix( c, d, t.x ), t.y ).div( norm.x.mul( norm.y ) );
+
+				};
+
+				const relief = seamless( ( q ) => mx_fractal_noise_vec3( vec3( q, 0.5 ), 4, 2.1, 0.55 ) );
+				const scalar = seamless( ( q ) => mx_noise_float( vec3( q, 7.7 ) ) );
+
+				const material = new THREE.NodeMaterial();
+				material.fragmentNode = vec4( relief, scalar );
+
+				const quad = new THREE.QuadMesh( material );
+
+				renderer.setRenderTarget( target );
+				quad.render( renderer );
+				renderer.setRenderTarget( null );
+
+				material.dispose();
+
+				return target.texture;
+
+			}
+
+			// a seeded random number generator ( mulberry32 )
+
+			function seededRandom( seed ) {
+
+				return () => {
+
+					seed = ( seed + 0x6D2B79F5 ) | 0;
+
+					let t = Math.imul( seed ^ ( seed >>> 15 ), 1 | seed );
+					t = ( t + Math.imul( t ^ ( t >>> 7 ), 61 | t ) ) ^ t;
+
+					return ( ( t ^ ( t >>> 14 ) ) >>> 0 ) / 4294967296;
+
+				};
+
+			}
+
+			// the heights of the mountain on a grid: a massif rising from the sea to a summit in the middle, its slopes cut by
+			// ridges of a fractal noise, their crests sharp and their valleys smooth
+
+			const noise = new ImprovedNoise();
+			const GRID = SEGMENTS + 1;
+			const CELL = MOUNTAIN_SIZE / SEGMENTS;
+			const heights = new Float32Array( GRID * GRID );
+
+			function computeHeight( x, z ) {
+
+				// the ridges, larger and turned around the summit by a warp of the coordinates
+
+				const wx = x + noise.noise( x / 9000, z / 9000, 1.3 ) * 3000;
+				const wz = z + noise.noise( x / 9000, z / 9000, 8.1 ) * 3000;
+
+				let frequency = 1 / 3500, amplitude = 1, weight = 1, sum = 0, total = 0;
+
+				for ( let octave = 0; octave < 8; octave ++ ) {
+
+					let ridge = 1 - Math.abs( noise.noise( wx * frequency, wz * frequency, octave * 7.3 ) );
+
+					ridge *= ridge * weight;
+					weight = Math.min( ridge * 2, 1 ); // the details on the crests, not in the valleys
+
+					sum += ridge * amplitude;
+					total += amplitude;
+
+					frequency *= 2.05;
+					amplitude *= 0.5;
+
+				}
+
+				// the massif: a cone with concave slopes, the summit off the middle. Its shape is warped by a large noise, so the
+				// coast has bays and headlands, and it ends before the edges of the grid
+
+				const mx = x + noise.noise( x / 14000, z / 14000, 2.2 ) * 7000;
+				const mz = z + noise.noise( x / 14000, z / 14000, 9.9 ) * 7000;
+				const r = Math.hypot( mx - 1500, mz + 1000 ) / ( MOUNTAIN_SIZE * 0.44 );
+				const edge = 1 - THREE.MathUtils.smoothstep( Math.max( Math.abs( x ), Math.abs( z ) ) / ( MOUNTAIN_SIZE / 2 ), 0.88, 0.99 );
+				const massif = Math.pow( Math.max( 1 - r, 0 ), 1.7 ) * edge;
+
+				return MOUNTAIN_HEIGHT * ( massif * 0.6 + massif * ( sum / total ) * 0.75 ) - 60 * ( 1 - massif );
+
+			}
+
+			function bakeHeights() {
+
+				for ( let iz = 0; iz < GRID; iz ++ ) {
+
+					for ( let ix = 0; ix < GRID; ix ++ ) {
+
+						heights[ iz * GRID + ix ] = computeHeight( ix * CELL - MOUNTAIN_SIZE / 2, iz * CELL - MOUNTAIN_SIZE / 2 );
+
+					}
+
+				}
+
+			}
+
+			// the height at ( x, z ), interpolated on the grid
+
+			function getHeight( x, z ) {
+
+				const fx = THREE.MathUtils.clamp( ( x + MOUNTAIN_SIZE / 2 ) / CELL, 0, SEGMENTS - 1e-4 );
+				const fz = THREE.MathUtils.clamp( ( z + MOUNTAIN_SIZE / 2 ) / CELL, 0, SEGMENTS - 1e-4 );
+				const ix = Math.floor( fx ), iz = Math.floor( fz );
+				const tx = fx - ix, tz = fz - iz;
+				const i = iz * GRID + ix;
+
+				return ( heights[ i ] * ( 1 - tx ) + heights[ i + 1 ] * tx ) * ( 1 - tz ) + ( heights[ i + GRID ] * ( 1 - tx ) + heights[ i + GRID + 1 ] * tx ) * tz;
+
+			}
+
+			// 1 on level ground, toward 0 on a cliff: the y of the normal
+
+			function getFlatness( x, z ) {
+
+				const hx = getHeight( x + CELL, z ) - getHeight( x - CELL, z );
+				const hz = getHeight( x, z + CELL ) - getHeight( x, z - CELL );
+
+				return 2 * CELL / Math.sqrt( hx * hx + 4 * CELL * CELL + hz * hz );
+
+			}
+
+			// the mountain: tiles of the grid, their normals from the whole grid so the light is continuous across them, and a
+			// skirt going down along their edges. The material: the floor of the forest, meadows above the treeline, rock on the
+			// steep slopes and snow on the peaks
+
+			function createTile( tx, tz ) {
+
+				const n = TILE_SEGMENTS + 1;
+				const positions = [], normals = [], indices = [];
+
+				const vertex = ( ix, iz, drop ) => {
+
+					const gx = tx * TILE_SEGMENTS + ix, gz = tz * TILE_SEGMENTS + iz;
+					const i = gz * GRID + gx;
+
+					const h0 = heights[ gz * GRID + Math.max( gx - 1, 0 ) ], h1 = heights[ gz * GRID + Math.min( gx + 1, SEGMENTS ) ];
+					const v0 = heights[ Math.max( gz - 1, 0 ) * GRID + gx ], v1 = heights[ Math.min( gz + 1, SEGMENTS ) * GRID + gx ];
+					const nx = h0 - h1, nz = v0 - v1, ny = 2 * CELL, length = Math.hypot( nx, ny, nz );
+
+					positions.push( gx * CELL - MOUNTAIN_SIZE / 2, heights[ i ] - drop, gz * CELL - MOUNTAIN_SIZE / 2 );
+					normals.push( nx / length, ny / length, nz / length );
+
+					return positions.length / 3 - 1;
+
+				};
+
+				for ( let iz = 0; iz < n; iz ++ ) for ( let ix = 0; ix < n; ix ++ ) vertex( ix, iz, 0 );
+
+				for ( let iz = 0; iz < TILE_SEGMENTS; iz ++ ) {
+
+					for ( let ix = 0; ix < TILE_SEGMENTS; ix ++ ) {
+
+						const a = iz * n + ix, b = ( iz + 1 ) * n + ix, c = ( iz + 1 ) * n + ix + 1, d = iz * n + ix + 1;
+
+						indices.push( a, b, d, b, c, d );
+
+					}
+
+				}
+
+				// the skirt: the vertices of the edges again, lower, facing out of the tile
+
+				const edges = [
+					[ ( k ) => [ k, 0 ], [ 0, - 1 ]],
+					[ ( k ) => [ TILE_SEGMENTS, k ], [ 1, 0 ]],
+					[ ( k ) => [ TILE_SEGMENTS - k, TILE_SEGMENTS ], [ 0, 1 ]],
+					[ ( k ) => [ 0, TILE_SEGMENTS - k ], [ - 1, 0 ]]
+				];
+
+				const p = new THREE.Vector3(), q = new THREE.Vector3(), r = new THREE.Vector3();
+
+				for ( const [ at, [ ox, oz ]] of edges ) {
+
+					for ( let k = 0; k < TILE_SEGMENTS; k ++ ) {
+
+						const [ ax, az ] = at( k ), [ bx, bz ] = at( k + 1 );
+						const a = az * n + ax, b = bz * n + bx;
+						const la = vertex( ax, az, SKIRT ), lb = vertex( bx, bz, SKIRT );
+
+						// facing out of the tile
+
+						p.fromArray( positions, a * 3 );
+						q.fromArray( positions, b * 3 ).sub( p );
+						r.fromArray( positions, la * 3 ).sub( p );
+
+						if ( q.cross( r ).dot( p.set( ox, 0, oz ) ) > 0 ) indices.push( a, b, la, b, lb, la );
+						else indices.push( a, la, b, b, la, lb );
+
+					}
+
+				}
+
+				const geometry = new THREE.BufferGeometry();
+				geometry.setAttribute( 'position', new THREE.Float32BufferAttribute( positions, 3 ) );
+				geometry.setAttribute( 'normal', new THREE.Float32BufferAttribute( normals, 3 ) );
+				geometry.setIndex( indices );
+
+				return geometry;
+
+			}
+
+			function createMountain( detailTexture ) {
+
+				bakeHeights();
+
+				const p = positionWorld;
+				const altitude = p.y.div( MOUNTAIN_HEIGHT );
+				const steep = normalWorld.y.oneMinus();
+
+				// the noise: the detail texture at a frequency in noise features per metre, projected on the three planes so
+				// the cliffs aren't stretched
+
+				const detail = ( coord, frequency ) => texture( detailTexture, coord.mul( frequency / DETAIL_PERIOD ) );
+
+				const weights = pow( abs( normalWorld ), vec3( 4 ) );
+				const planes = weights.div( weights.x.add( weights.y ).add( weights.z ) );
+				const triplanar = ( frequency ) => detail( p.zy, frequency ).mul( planes.x ).add( detail( p.xz, frequency ).mul( planes.y ) ).add( detail( p.xy, frequency ).mul( planes.z ) );
+
+				const coarse = triplanar( 0.012 );
+				const fine = triplanar( 0.09 );
+				const patches = detail( p.xz, 0.004 ).a;
+				const grain = fine.a;
+
+				// the details smaller than the vertices of the mesh, in the normals: broken rock on the steep slopes, a softer
+				// relief on the meadows. They fade out in the distance, where they would only shimmer
+
+				const near = smoothstep( 6000, 500, distance( p, cameraPosition ) );
+				const rocky = smoothstep( 0.12, 0.35, steep );
+				const relief = coarse.rgb.mul( mix( 0.25, 0.9, rocky ) ).add( fine.rgb.mul( mix( 0.06, 0.3, rocky ) ).mul( near ) );
+
+				const normal = normalize( normalWorld.add( relief.mul( vec3( 1, 0.25, 1 ) ) ) );
+
+				// the colours: the floor of the forest, dry meadows above the treeline, the shore; rock in layers on the steep
+				// slopes, darker in its cracks; snow on the high ground where it can lie
+
+				const strata = detail( vec2( p.x.add( p.z ).mul( 0.03 ), p.y ), 0.06 ).a.mul( 0.5 ).add( 0.5 );
+				const cracks = smoothstep( 0.2, - 0.4, relief.y ).mul( rocky );
+				const rock = mix( color( 0x5d5650 ), color( 0x8a8378 ), strata ).mul( grain.mul( 0.15 ).add( 1 ) ).mul( cracks.mul( - 0.45 ).add( 1 ) );
+
+				let ground = mix( color( 0x2e2b1c ), color( 0x3a4627 ), patches.mul( 0.5 ).add( 0.5 ) ); // needles and moss
+				ground = mix( ground, mix( color( 0x6e7442 ), color( 0x9a8f5a ), grain.mul( 0.5 ).add( 0.5 ) ), smoothstep( TREELINE - 0.06, TREELINE + 0.04, altitude.add( patches.mul( 0.04 ) ) ) );
+				ground = mix( ground, color( 0xb8a985 ), smoothstep( 0.008, 0.001, altitude ) ); // the shore
+				ground = mix( ground, rock, smoothstep( 0.2, 0.34, steep.add( grain.mul( 0.03 ) ) ) );
+				ground = mix( ground, color( 0xf2f5f8 ), smoothstep( SNOWLINE, SNOWLINE + 0.06, altitude.add( grain.mul( 0.03 ) ) ).mul( smoothstep( 0.42, 0.22, steep.sub( relief.y.mul( 0.15 ) ) ) ) );
+
+				const material = new THREE.MeshStandardNodeMaterial( { roughness: 0.95, metalness: 0 } );
+				material.colorNode = ground;
+				material.normalNode = transformNormalToView( normal );
+
+
+				for ( let tz = 0; tz < TILES; tz ++ ) {
+
+					for ( let tx = 0; tx < TILES; tx ++ ) {
+
+						const tile = new THREE.Mesh( createTile( tx, tz ), material );
+						tile.castShadow = tile.receiveShadow = true;
+						world.add( tile );
+
+					}
+
+				}
+
+				// the sea: small waves near the camera catch the sun, the sky is reflected toward the horizon
+
+				const seaMaterial = new THREE.MeshStandardNodeMaterial( { color: 0x0a2433, roughness: 0.07, metalness: 0, envMap: scene.environment, envMapIntensity: 0.25 } );
+				const waves = detail( positionWorld.xz.add( time.mul( vec2( 1.1, 0.7 ) ) ), 0.035 ).add( detail( positionWorld.xz.sub( time.mul( vec2( 0.6, 1.3 ) ) ), 0.11 ).mul( 0.5 ) );
+				const calm = smoothstep( 20000, 1000, distance( positionWorld, cameraPosition ) );
+				seaMaterial.normalNode = transformNormalToView( normalize( vec3( waves.x.mul( calm ).mul( 0.08 ), 1, waves.z.mul( calm ).mul( 0.08 ) ) ) );
+
+				const sea = new THREE.Mesh( new THREE.PlaneGeometry( 2000000, 2000000 ), seaMaterial );
+				sea.rotation.x = - Math.PI / 2;
+				sea.receiveShadow = true;
+				scene.add( sea );
+
+			}
+
+			// a geometry of the given vertices: `position`, `normal` and `uv`, the triangles wound to face along the normals
+
+			function createGeometry( positions, normals, uvs, indices ) {
+
+				const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), normal = new THREE.Vector3();
+
+				for ( let i = 0; i < indices.length; i += 3 ) {
+
+					const ia = indices[ i ], ib = indices[ i + 1 ], ic = indices[ i + 2 ];
+
+					a.fromArray( positions, ia * 3 );
+					b.fromArray( positions, ib * 3 ).sub( a );
+					c.fromArray( positions, ic * 3 ).sub( a );
+
+					normal.fromArray( normals, ia * 3 );
+					normal.x += normals[ ib * 3 ] + normals[ ic * 3 ];
+					normal.y += normals[ ib * 3 + 1 ] + normals[ ic * 3 + 1 ];
+					normal.z += normals[ ib * 3 + 2 ] + normals[ ic * 3 + 2 ];
+
+					if ( b.cross( c ).dot( normal ) < 0 ) {
+
+						indices[ i + 1 ] = ic;
+						indices[ i + 2 ] = ib;
+
+					}
+
+				}
+
+				const geometry = new THREE.BufferGeometry();
+				geometry.setAttribute( 'position', new THREE.Float32BufferAttribute( positions, 3 ) );
+				geometry.setAttribute( 'normal', new THREE.Float32BufferAttribute( normals, 3 ) );
+				geometry.setAttribute( 'uv', new THREE.Float32BufferAttribute( uvs, 2 ) );
+				geometry.setIndex( indices );
+
+				return geometry;
+
+			}
+
+			// the pine: a trunk and tiers of drooping branches, each tier a closed skirt with a jagged rim. The uv holds the
+			// colour: x is the shade of the needles ( dark inside the crown and under the branches, light at the tips ), y is 1 on
+			// the trunk
+
+			function createPineGeometry() {
+
+				const TIERS = 11, SEGMENTS = 24, RINGS = 4;
+
+				const random = seededRandom( 7 );
+				const positions = [], normals = [], uvs = [], indices = [];
+				const normal = new THREE.Vector3();
+
+				const push = ( x, y, z, nx, ny, nz, shade ) => {
+
+					normal.set( nx, ny, nz ).normalize();
+
+					positions.push( x, y, z );
+					normals.push( normal.x, normal.y, normal.z );
+					uvs.push( shade, 0 );
+
+					return positions.length / 3 - 1;
+
+				};
+
+				for ( let i = 0; i < TIERS; i ++ ) {
+
+					const f = i / ( TIERS - 1 );
+
+					const rimY = THREE.MathUtils.lerp( CROWN_BASE, TREE_HEIGHT - 1.9, f );
+					const rimRadius = THREE.MathUtils.lerp( CROWN_RADIUS, 0.5, Math.pow( f, 0.9 ) ) * ( 0.9 + random() * 0.2 );
+					const tierHeight = THREE.MathUtils.lerp( 2.6, 1.9, f );
+					const innerRadius = THREE.MathUtils.lerp( 0.32, 0.03, f );
+					const turn = random() * Math.PI * 2;
+
+					const top = [], under = [];
+
+					for ( let k = 0; k < SEGMENTS; k ++ ) {
+
+						const angle = turn + k / SEGMENTS * Math.PI * 2;
+						const cos = Math.cos( angle ), sin = Math.sin( angle );
+
+						// the branches: every other vertex of the rim is a tip
+						const lobe = ( k % 2 === 0 ? 1 : 0.68 ) * ( 0.85 + random() * 0.3 );
+						const sag = random() * 0.35;
+						const light = 0.85 + random() * 0.3;
+
+						// the top of the skirt, from the trunk to the rim
+						const column = [];
+
+						for ( let j = 0; j <= RINGS; j ++ ) {
+
+							const t = j / RINGS;
+							const radius = innerRadius + ( rimRadius * THREE.MathUtils.lerp( 1, lobe, t ) - innerRadius ) * t;
+							const y = rimY + tierHeight * ( 1 - Math.pow( t, 1.4 ) ) - sag * t * t;
+
+							column.push( push( cos * radius, y, sin * radius, cos * tierHeight, rimRadius * 0.8, sin * tierHeight, THREE.MathUtils.lerp( 0.3, 1, t * t ) * light ) );
+
+						}
+
+						top.push( column );
+
+						// its underside, from the rim back to the trunk, in the shade
+						const radius = rimRadius * lobe, y = rimY - sag;
+
+						under.push( [
+							push( cos * radius, y, sin * radius, cos * 0.4, - 1, sin * 0.4, 0.22 ),
+							push( cos * innerRadius * 1.5, rimY + tierHeight * 0.3, sin * innerRadius * 1.5, cos * 0.4, - 1, sin * 0.4, 0.05 )
+						] );
+
+					}
+
+					for ( const columns of [ top, under ] ) {
+
+						for ( let k = 0; k < SEGMENTS; k ++ ) {
+
+							const current = columns[ k ], next = columns[ ( k + 1 ) % SEGMENTS ];
+
+							for ( let j = 0; j < current.length - 1; j ++ ) {
+
+								indices.push( current[ j ], current[ j + 1 ], next[ j ], next[ j ], current[ j + 1 ], next[ j + 1 ] );
+
+							}
+
+						}
+
+					}
+
+				}
+
+				const crown = createGeometry( positions, normals, uvs, indices );
+
+				// the trunk goes into the ground: the trees of a clump stand on a plane, not on the ground itself
+
+				const trunk = new THREE.CylinderGeometry( 0.05, 0.3, TREE_HEIGHT - 1 + TRUNK_DEPTH, 8, 3, true );
+				trunk.translate( 0, ( TREE_HEIGHT - 1 - TRUNK_DEPTH ) / 2, 0 );
+
+				const trunkUv = trunk.getAttribute( 'uv' );
+				for ( let i = 0; i < trunkUv.count; i ++ ) trunkUv.setXY( i, 0, 1 );
+
+				const geometry = mergeGeometries( [ crown, trunk ] );
+				geometry.computeBoundingBox();
+				geometry.computeBoundingSphere();
+
+				return geometry;
+
+			}
+
+			// the tint of a tree, see TINT_WARM
+
+			const tintColor = new THREE.Color();
+
+			function getTint( t ) {
+
+				return tintColor.copy( TINT_WARM ).lerp( TINT_COOL, t );
+
+			}
+
+			// a clump: a few pines around its centre, each with its own size, turn and shade, at least a crown apart
+
+			function createClump( pine, random ) {
+
+				const trees = [];
+
+				for ( let attempt = 0; trees.length < CLUMP_TREES && attempt < 400; attempt ++ ) {
+
+					const angle = random() * Math.PI * 2, radius = Math.sqrt( random() ) * CLUMP_RADIUS;
+					const x = Math.cos( angle ) * radius, z = Math.sin( angle ) * radius;
+					const height = 0.7 + random() * random() * 0.7;
+					const width = height * ( 0.8 + random() * 0.4 );
+
+					if ( trees.some( ( tree ) => Math.hypot( tree.x - x, tree.z - z ) < CROWN_RADIUS * ( tree.width + width ) * 0.75 ) ) continue;
+
+					trees.push( { x, z, angle: random() * Math.PI * 2, width, height, light: 0.8 + random() * 0.4 } );
+
+				}
+
+				const matrix = new THREE.Matrix4(), position = new THREE.Vector3(), quaternion = new THREE.Quaternion(), scale = new THREE.Vector3();
+
+				const geometries = trees.map( ( tree ) => {
+
+					const geometry = pine.clone();
+					const uvs = geometry.getAttribute( 'uv' );
+
+					for ( let i = 0; i < uvs.count; i ++ ) uvs.setX( i, uvs.getX( i ) * tree.light );
+
+					quaternion.setFromAxisAngle( new THREE.Vector3( 0, 1, 0 ), tree.angle );
+					geometry.applyMatrix4( matrix.compose( position.set( tree.x, - 0.3, tree.z ), quaternion, scale.set( tree.width, tree.height, tree.width ) ) );
+
+					return geometry;
+
+				} );
+
+				const geometry = mergeGeometries( geometries );
+				geometry.computeBoundingBox();
+				geometry.computeBoundingSphere();
+
+				// the cones of the forest mesh: one per three neighbouring trees, around the clump, covering their crowns
+
+				trees.sort( ( a, b ) => Math.atan2( a.z, a.x ) - Math.atan2( b.z, b.x ) );
+
+				const cones = [];
+
+				for ( let i = 0; i < trees.length; i += 3 ) {
+
+					const group = trees.slice( i, i + 3 );
+					const x = group.reduce( ( sum, tree ) => sum + tree.x, 0 ) / group.length;
+					const z = group.reduce( ( sum, tree ) => sum + tree.z, 0 ) / group.length;
+
+					cones.push( {
+						x, z,
+						radius: Math.max( ...group.map( ( tree ) => Math.hypot( tree.x - x, tree.z - z ) * 0.6 + CROWN_RADIUS * tree.width ) ),
+						base: CROWN_BASE * Math.max( ...group.map( ( tree ) => tree.height ) ),
+						top: TREE_HEIGHT * Math.max( ...group.map( ( tree ) => tree.height ) ),
+						light: group.reduce( ( sum, tree ) => sum + tree.light, 0 ) / group.length,
+						angle: group[ 0 ].angle
+					} );
+
+				}
+
+				return { geometry, trees, cones };
+
+			}
+
+			// the forest: clumps of pines are scattered over the wooded slopes of the mountain and sorted into square blocks.
+			// Each block is a LOD object with two levels: the instanced clumps of the block, drawn as meshes or as impostors per
+			// clump by the pipeline, and beyond the distance of the forest mesh a single mesh of the whole block, a pyramid per
+			// three trees
+
+			function createForest() {
+
+				const pine = createPineGeometry();
+
+				// the needles by their shade, the bark on the trunk. The colour of the instances is the tint of the clumps
+
+				const shade = uv().x, bark = uv().y;
+				const needles = mix( color( NEEDLES_DARK ), color( NEEDLES_LIGHT ), shade );
+
+				const treeMaterial = new THREE.MeshStandardNodeMaterial( { roughness: 0.9, metalness: 0 } );
+				treeMaterial.colorNode = stage( mix( needles, color( BARK ), bark ), 0 );
+
+				// the clumps and their impostors, baked by the pipeline before they are drawn: the clumps whose bounding sphere
+				// is smaller on the screen than the radius of the impostor are drawn as camera-facing quads showing the baked
+				// views
+
+				const random = seededRandom( 13 );
+
+				const clumps = [];
+
+				for ( let i = 0; i < CLUMP_VARIANTS; i ++ ) {
+
+					const clump = createClump( pine, random );
+
+					clump.atlas = new ImpostorAtlas( new THREE.Mesh( clump.geometry, treeMaterial ) );
+					clump.atlas.tileWidth = 128;
+					clump.atlas.screenRadius = parameters.impostorRadius;
+					clump.atlas.material.colorNode = vec4( stage( clump.atlas.material.colorNode.rgb, 1 ), clump.atlas.material.colorNode.a );
+
+					clumps.push( clump );
+					atlases.push( clump.atlas );
+
+				}
+
+				// the mesh of a block: the uv of its pyramids holds the shade of the needles and the tint of the tree
+
+				const forestMaterial = new THREE.MeshStandardNodeMaterial( { roughness: 0.9, metalness: 0 } );
+				forestMaterial.colorNode = stage( needles.mul( mix( color( TINT_WARM ), color( TINT_COOL ), uv().y ) ), 2 );
+
+				// the clumps: on the wooded band of the mountain, on the gentler slopes, in stands with clearings between them.
+				// A grid of the accepted clumps keeps them apart
+
+				const half = MOUNTAIN_SIZE * 0.5;
+				const columns = Math.ceil( MOUNTAIN_SIZE / BLOCK_SIZE );
+				const gridColumns = Math.ceil( MOUNTAIN_SIZE / CLUMP_SPACING );
+
+				const cells = new Map();
+				const taken = new Map();
+
+				const isTaken = ( x, z ) => {
+
+					const gx = Math.floor( ( x + half ) / CLUMP_SPACING ), gz = Math.floor( ( z + half ) / CLUMP_SPACING );
+
+					for ( let dz = - 1; dz <= 1; dz ++ ) {
+
+						for ( let dx = - 1; dx <= 1; dx ++ ) {
+
+							const other = taken.get( ( gz + dz ) * gridColumns + gx + dx );
+
+							if ( other !== undefined && Math.hypot( other[ 0 ] - x, other[ 1 ] - z ) < CLUMP_SPACING ) return true;
+
+						}
+
+					}
+
+					return false;
+
+				};
+
+				for ( let attempt = 0; treeCount < TREES && attempt < TREES * 10; attempt ++ ) {
+
+					const x = ( random() * 2 - 1 ) * half;
+					const z = ( random() * 2 - 1 ) * half;
+					const y = getHeight( x, z );
+					const altitude = y / MOUNTAIN_HEIGHT;
+
+					if ( altitude < 0.01 || altitude > TREELINE + 0.04 || getFlatness( x, z ) < 0.75 ) continue; // above the shore, below the treeline
+
+					const stand = THREE.MathUtils.smoothstep( noise.noise( x * 0.003, z * 0.003, 3.7 ), - 0.55, - 0.2 );
+					const treeline = 1 - THREE.MathUtils.smoothstep( altitude, TREELINE - 0.08, TREELINE + 0.04 );
+
+					if ( random() >= stand * treeline || isTaken( x, z ) ) continue;
+
+					taken.set( Math.floor( ( z + half ) / CLUMP_SPACING ) * gridColumns + Math.floor( ( x + half ) / CLUMP_SPACING ), [ x, z ] );
+
+					// the variant, the size and the tint: stands of similar trees, each clump a little different
+
+					const variant = Math.floor( random() * CLUMP_VARIANTS );
+					const region = noise.noise( x * 0.003, z * 0.003, 11.3 ) * 0.5 + 0.5;
+					const size = ( 0.85 + random() * 0.3 ) * ( 0.8 + region * 0.4 );
+					const tint = THREE.MathUtils.clamp( noise.noise( x * 0.006, z * 0.006, 5.1 ) * 0.9 + 0.5 + ( random() - 0.5 ) * 0.5, 0, 1 );
+
+					// the slope of the ground under the clump: its trees stand on this plane
+
+					const slopeX = THREE.MathUtils.clamp( ( getHeight( x + CLUMP_RADIUS, z ) - getHeight( x - CLUMP_RADIUS, z ) ) / ( 2 * CLUMP_RADIUS ), - 0.6, 0.6 );
+					const slopeZ = THREE.MathUtils.clamp( ( getHeight( x, z + CLUMP_RADIUS ) - getHeight( x, z - CLUMP_RADIUS ) ) / ( 2 * CLUMP_RADIUS ), - 0.6, 0.6 );
+
+					const key = Math.floor( ( z + half ) / BLOCK_SIZE ) * columns + Math.floor( ( x + half ) / BLOCK_SIZE );
+
+					let cell = cells.get( key );
+
+					if ( cell === undefined ) cells.set( key, cell = [] );
+
+					cell.push( { x, y, z, angle: random() * Math.PI * 2, size, tint, slopeX, slopeZ, variant } );
+
+					treeCount += clumps[ variant ].trees.length;
+
+				}
+
+				const matrix = new THREE.Matrix4(), shear = new THREE.Matrix4(), position = new THREE.Vector3(), quaternion = new THREE.Quaternion(), scale = new THREE.Vector3();
+				const up = new THREE.Vector3( 0, 1, 0 ), tree = new THREE.Vector3();
+
+				const SIDES = 3;
+
+				for ( const cell of cells.values() ) {
+
+					// the LOD object at the middle of the clumps of the block: its distance to the camera selects the level
+
+					const center = new THREE.Vector3();
+
+					for ( const clump of cell ) center.x += clump.x, center.y += clump.y, center.z += clump.z;
+
+					center.divideScalar( cell.length );
+
+					const block = new THREE.LOD();
+					block.position.copy( center );
+					block.userData.trees = 0;
+
+					// the first level: the clumps of each variant
+
+					const trees = new THREE.Group();
+					const meshes = clumps.map( ( clump, variant ) => new THREE.InstancedMesh( clump.geometry, treeMaterial, cell.filter( ( c ) => c.variant === variant ).length ) );
+					const counts = new Array( CLUMP_VARIANTS ).fill( 0 );
+
+					// the second level: a pyramid per tree, as wide as its crown, darker at its base
+
+					const positions = [], normals = [], uvs = [], indices = [];
+
+					for ( const clump of cell ) {
+
+						// the clump: turned and scaled, then sheared along the slope, its trees stay upright
+
+						position.set( clump.x, clump.y, clump.z ).sub( center );
+						quaternion.setFromAxisAngle( up, clump.angle );
+						scale.setScalar( clump.size );
+
+						shear.set( 1, 0, 0, 0, clump.slopeX, 1, clump.slopeZ, 0, 0, 0, 1, 0, 0, 0, 0, 1 );
+						matrix.compose( position.set( 0, 0, 0 ), quaternion, scale ).premultiply( shear ).setPosition( clump.x - center.x, clump.y - center.y, clump.z - center.z );
+
+						const mesh = meshes[ clump.variant ];
+						const index = counts[ clump.variant ] ++;
+
+						mesh.setMatrixAt( index, matrix );
+						mesh.setColorAt( index, getTint( clump.tint ) );
+
+						for ( const { x, z, angle, radius, base, top, light } of clumps[ clump.variant ].cones ) {
+
+							tree.set( x, - 0.3, z ).applyMatrix4( matrix );
+
+							const apex = positions.length / 3;
+							const turn = clump.angle + angle;
+
+							positions.push( tree.x, tree.y + top * clump.size, tree.z );
+							normals.push( 0, 1, 0 );
+							uvs.push( 0.9 * light, clump.tint );
+
+							for ( let k = 0; k < SIDES; k ++ ) {
+
+								const a = turn + k / SIDES * Math.PI * 2;
+								const cos = Math.cos( a ), sin = Math.sin( a );
+
+								positions.push( tree.x + cos * radius * clump.size, tree.y + base * clump.size, tree.z + sin * radius * clump.size );
+								normals.push( cos * 0.9, 0.44, sin * 0.9 );
+								uvs.push( 0.45 * light, clump.tint );
+
+								indices.push( apex, apex + 1 + k, apex + 1 + ( k + 1 ) % SIDES );
+
+							}
+
+						}
+
+						block.userData.trees += clumps[ clump.variant ].trees.length;
+
+					}
+
+					for ( let variant = 0; variant < CLUMP_VARIANTS; variant ++ ) {
+
+						const mesh = meshes[ variant ];
+
+						if ( mesh.count === 0 ) continue;
+
+						mesh.castShadow = mesh.receiveShadow = true;
+						mesh.computeBoundingSphere();
+
+						pipeline.setImpostor( mesh, clumps[ variant ].atlas );
+
+						trees.add( mesh );
+
+					}
+
+					const forestMesh = new THREE.Mesh( createGeometry( positions, normals, uvs, indices ), forestMaterial );
+					forestMesh.castShadow = forestMesh.receiveShadow = true;
+
+					block.addLevel( trees, 0 );
+					block.addLevel( forestMesh, parameters.forestDistance );
+
+					world.add( block );
+					blocks.push( block );
+
+				}
+
+			}
+
+			function createGUI() {
+
+				const gui = renderer.inspector.createParameters( 'Settings' );
+
+				gui.add( parameters, 'stages' ).name( 'Color stages' ).onChange( ( value ) => {
+
+					stages.value = value ? 1 : 0;
+
+				} );
+
+				gui.add( parameters, 'impostors' ).name( 'Impostors' ).onChange( updateImpostors );
+				gui.add( parameters, 'impostorRadius', 10, 400, 5 ).name( 'Impostor radius (px)' ).onChange( updateImpostors );
+				gui.add( parameters, 'forestDistance', 600, 10000, 50 ).name( 'Forest mesh distance (m)' ).onChange( updateForestDistance );
+
+			}
+
+			// without impostors the radius is 0: no clump is drawn as an impostor, the batches of the pipeline stay the same
+
+			function updateImpostors() {
+
+				for ( const atlas of atlases ) atlas.screenRadius = parameters.impostors ? parameters.impostorRadius : 0;
+
+				world.needsUpdate = true;
+
+			}
+
+			function updateForestDistance() {
+
+				for ( const block of blocks ) block.levels[ 1 ].distance = parameters.forestDistance;
+
+				world.needsUpdate = true;
+
+			}
+
+			function onWindowResize() {
+
+				camera.aspect = window.innerWidth / window.innerHeight;
+				camera.updateProjectionMatrix();
+
+				renderer.setSize( window.innerWidth, window.innerHeight );
+
+			}
+
+			function formatCount( value ) {
+
+				return value >= 1e6 ? ( value / 1e6 ).toFixed( 1 ) + 'M' : value >= 1e3 ? ( value / 1e3 ).toFixed( 0 ) + 'k' : String( value );
+
+			}
+
+			function animate() {
+
+				controls.update();
+
+				// the camera stays above the ground and the sea
+
+				camera.position.y = Math.max( camera.position.y, Math.max( getHeight( camera.position.x, camera.position.z ), 0 ) + 3 );
+
+				sky.position.copy( camera.position );
+
+				renderer.render( scene, camera );
+
+				const info = pipeline.info;
+
+				stats.textContent = `${ formatCount( treeCount ) } trees | ${ formatCount( info.triangles ) } triangles drawn, ${ formatCount( info.impostors ) } impostors`;
+
+			}
+
+		</script>
+	</body>
+</html>

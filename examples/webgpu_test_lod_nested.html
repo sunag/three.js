@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<title>three.js webgpu - test - nested LOD</title>
+		<meta charset="utf-8">
+		<style>
+			body { margin: 0; background: #000; color: #fff; font: 12px monospace; }
+			#result { position: absolute; top: 0; left: 0; margin: 4px; }
+		</style>
+	</head>
+	<body>
+		<pre id="result"></pre>
+
+		<script type="importmap">
+			{
+				"imports": {
+					"three": "../src/Three.WebGPU.js",
+					"three/webgpu": "../src/Three.WebGPU.js",
+					"three/tsl": "../src/Three.TSL.js",
+					"three/addons/": "./jsm/"
+				}
+			}
+		</script>
+
+		<script type="module">
+
+			// ?pipeline=standard|meshlet|vb  ?case=nested|forest  ?dist=<camera distance>
+			//
+			// nested: LOD( 0: group of 3 x LOD( 0: red sphere, 20: green sphere ), 60: blue bar )
+			// forest: LOD( 0: instanced red knots with an impostor, 60: blue bar )
+			//
+			// the result counts the pixels of each color
+
+			import * as THREE from 'three/webgpu';
+			import { vec4 } from 'three/tsl';
+
+			import { MeshletDrawingPipeline } from 'three/addons/pipelines/MeshletDrawingPipeline.js';
+			import { VisibilityBufferDrawingPipeline } from 'three/addons/pipelines/VisibilityBufferDrawingPipeline.js';
+			import { ImpostorAtlas } from 'three/addons/utils/ImpostorAtlas.js';
+
+			const params = new URLSearchParams( location.search );
+			const pipelineName = params.get( 'pipeline' ) || 'standard';
+			const testCase = params.get( 'case' ) || 'nested';
+			const dist = parseFloat( params.get( 'dist' ) || '10' );
+
+			const WIDTH = 512, HEIGHT = 512;
+
+			const renderer = new THREE.WebGPURenderer( { antialias: false } );
+			renderer.setPixelRatio( 1 );
+			renderer.setSize( WIDTH, HEIGHT );
+			document.body.appendChild( renderer.domElement );
+
+			await renderer.init();
+
+			if ( pipelineName === 'meshlet' ) renderer.drawingPipeline = new MeshletDrawingPipeline();
+			if ( pipelineName === 'vb' ) renderer.drawingPipeline = new VisibilityBufferDrawingPipeline();
+
+			const scene = new THREE.Scene();
+			scene.background = new THREE.Color( 0x000000 );
+
+			const camera = new THREE.PerspectiveCamera( 40, WIDTH / HEIGHT, 0.1, 1000 );
+			camera.position.set( 0, 0, dist );
+			camera.lookAt( 0, 0, 0 );
+
+			const red = new THREE.MeshBasicNodeMaterial( { color: 0xff0000 } );
+			const green = new THREE.MeshBasicNodeMaterial( { color: 0x00ff00 } );
+			const blue = new THREE.MeshBasicNodeMaterial( { color: 0x0000ff } );
+
+			const outer = new THREE.LOD();
+			scene.add( outer );
+
+			// the far level of the outer LOD: a bar thinner than the near objects, so they stay visible around it
+
+			const bar = new THREE.Mesh( new THREE.BoxGeometry( 12, 0.5, 0.5, 8, 2, 2 ), blue );
+			outer.addLevel( bar, 60 );
+
+			if ( testCase === 'nested' ) {
+
+				const sphere = new THREE.SphereGeometry( 1, 32, 16 );
+				const group = new THREE.Group();
+
+				for ( let i = - 1; i <= 1; i ++ ) {
+
+					const inner = new THREE.LOD();
+					inner.position.x = i * 4;
+					inner.addLevel( new THREE.Mesh( sphere, red ), 0 );
+					inner.addLevel( new THREE.Mesh( sphere, green ), 20 );
+					group.add( inner );
+
+				}
+
+				outer.addLevel( group, 0 );
+
+			} else {
+
+				const knot = new THREE.TorusKnotGeometry( 0.6, 0.25, 128, 16 );
+				const trees = new THREE.InstancedMesh( knot, red, 3 );
+				const matrix = new THREE.Matrix4();
+
+				for ( let i = 0; i < 3; i ++ ) trees.setMatrixAt( i, matrix.makeTranslation( ( i - 1 ) * 4, 0, 0 ) );
+
+				if ( params.get( 'lod' ) === '0' ) scene.add( trees ); // without the LOD object
+				else outer.addLevel( trees, 0 );
+
+				if ( renderer.drawingPipeline.setImpostor !== undefined ) {
+
+					const atlas = new ImpostorAtlas( new THREE.Mesh( knot, red ) );
+					atlas.screenRadius = parseFloat( params.get( 'radius' ) || '24' );
+
+					// the impostors are yellow
+
+					atlas.material = new THREE.MeshBasicNodeMaterial( { colorNode: vec4( 1, 1, 0, atlas.sample( 'albedo' ).a ), alphaTest: 0.5 } );
+
+					renderer.drawingPipeline.setImpostor( trees, atlas );
+
+				}
+
+			}
+
+			outer.updateMatrixWorld( true );
+
+			// render some frames ( geometry clusters and pipelines are prepared over the first ones ), then count
+
+			const canvas = document.createElement( 'canvas' );
+			canvas.width = WIDTH;
+			canvas.height = HEIGHT;
+			const context = canvas.getContext( '2d', { willReadFrequently: true } );
+
+			let frame = 0;
+
+			renderer.setAnimationLoop( () => {
+
+				renderer.render( scene, camera );
+
+				if ( ++ frame < 60 ) return;
+
+				renderer.setAnimationLoop( null );
+
+				context.drawImage( renderer.domElement, 0, 0 );
+
+				const data = context.getImageData( 0, 0, WIDTH, HEIGHT ).data;
+				const count = { red: 0, green: 0, blue: 0, yellow: 0, other: 0 };
+
+				for ( let i = 0; i < data.length; i += 4 ) {
+
+					const r = data[ i ] > 128, g = data[ i + 1 ] > 128, b = data[ i + 2 ] > 128;
+
+					if ( r && g && ! b ) count.yellow ++;
+					else if ( r && ! g && ! b ) count.red ++;
+					else if ( g && ! r && ! b ) count.green ++;
+					else if ( b && ! r && ! g ) count.blue ++;
+					else if ( r || g || b ) count.other ++;
+
+				}
+
+				document.getElementById( 'result' ).textContent = JSON.stringify( { pipeline: pipelineName, case: testCase, dist, ...count } );
+
+			} );
+
+		</script>
+	</body>
+</html>

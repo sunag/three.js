@@ -137,6 +137,10 @@ class Attributes extends DataMap {
 			data.version = attribute.version;
 			data.generation = _generation ++;
 
+			// the whole array was uploaded, the update ranges added so far must not be uploaded again
+
+			attribute.clearUpdateRanges();
+
 			// interleaved buffer attributes are not event dispatchers
 
 			if ( attribute.isBufferAttribute === true ) {

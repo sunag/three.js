@@ -1924,26 +1924,30 @@ class WebGPUBackend extends Backend {
 
 		this.initTimestampQuery( computeGroup, _computePassDescriptor );
 
-		// a compute call inside of a render pass, e.g. from onBeforeRender(), splits the pass: the dispatches run
-		// between the draws before and after the call and can read the attachments drawn so far
+		// a compute call inside of a render pass, e.g. from onBeforeRender(), splits the pass: the draws so far are
+		// submitted, so the dispatches run in call order with them and with nested renders, which submit on their own
 
 		const renderContext = this.renderer._currentRenderContext;
 		const renderContextData = renderContext !== null ? this.get( renderContext ) : null;
 
-		if ( renderContextData !== null && renderContextData.currentPass instanceof GPURenderPassEncoder ) {
+		if ( renderContextData !== null && renderContextData.currentPass && this.renderer._currentRenderBundle === null ) {
 
 			renderContextData.currentPass.end();
+			renderContextData.currentPass = null;
+
+			submit( this.device, renderContextData.encoder.finish() );
+
+			renderContextData.encoder = this.device.createCommandEncoder( { label: 'renderContext_' + renderContext.id } );
 
 			groupGPU.renderContext = renderContext;
-			groupGPU.cmdEncoderGPU = renderContextData.encoder;
 
 		} else {
 
 			groupGPU.renderContext = null;
-			groupGPU.cmdEncoderGPU = this.device.createCommandEncoder( _commandEncoderDescriptor );
 
 		}
 
+		groupGPU.cmdEncoderGPU = this.device.createCommandEncoder( _commandEncoderDescriptor );
 		groupGPU.passEncoderGPU = groupGPU.cmdEncoderGPU.beginComputePass( _computePassDescriptor );
 		groupGPU.currentPipeline = null;
 
@@ -2085,15 +2089,13 @@ class WebGPUBackend extends Backend {
 
 		groupData.passEncoderGPU.end();
 
+		submit( this.device, groupData.cmdEncoderGPU.finish() );
+
 		if ( groupData.renderContext !== null ) {
 
 			this._resumeRenderPass( groupData.renderContext );
 
 			groupData.renderContext = null;
-
-		} else {
-
-			submit( this.device, groupData.cmdEncoderGPU.finish() );
 
 		}
 

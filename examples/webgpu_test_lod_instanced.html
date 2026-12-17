@@ -1,0 +1,593 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<title>three.js webgpu - test - instanced LOD levels</title>
+		<meta charset="utf-8">
+		<style>
+			body { margin: 0; background: #000; color: #fff; font: 12px monospace; }
+			#result { position: absolute; top: 0; left: 0; margin: 4px; white-space: pre-wrap; }
+		</style>
+	</head>
+	<body>
+		<pre id="result"></pre>
+
+		<script type="importmap">
+			{
+				"imports": {
+					"three": "../src/Three.WebGPU.js",
+					"three/webgpu": "../src/Three.WebGPU.js",
+					"three/tsl": "../src/Three.TSL.js",
+					"three/addons/": "./jsm/"
+				}
+			}
+		</script>
+
+		<script type="module">
+
+			// LOD( 0: trees ( red, G * K instances ), 60: clumps ( green, G instances ), 200: far ( blue, one mesh ) ): the
+			// GPU-driven pipelines switch trees and clumps per group, clump g stands for the trees g * K to g * K + K - 1.
+			//
+			// ?pipeline=standard|meshlet|vb
+			// ?dist=<camera distance to the forest center>  ?elev=<camera elevation in degrees>
+			// ?sweep=<comma list of distances>, measured one after the other
+			// ?transition=0|1    LOD.transition with a hysteresis of 0.1 per level
+			// ?impostor=1        an impostor on the trees ( yellow ), ?radius=<impostor screen radius>
+			// ?chain=1           LOD( 0: twigs ( magenta, G * K * J ), 35: trees, 60: clumps, 200: far )
+			// ?mirror=1          LOD( 0: near ( cyan, one mesh ), 50: trees, 100: clumps )
+			// ?fallback=1        one more clump: the counts are not multiples, the whole LOD object switches
+			// ?shift=1|2         after the first measure, the clumps of the first half of the groups move one cell away,
+			//                    with an update range ( 1 ) or the whole attribute ( 2 )
+			// ?addlod=1          after the first measure, another LOD object is added, out of the view
+			// ?spacing=<n>       the distance between the groups ( 10 )
+			// ?detail=1          subdivided boxes, with several levels of detail
+			// ?lodTransition=<n> ?occlusion=0   options of the pipeline
+			// ?move=1            the camera moves back and forth, nothing is measured
+			// ?shadow=1          the levels cast shadows on a lit ground, with the levels selected by the camera
+			//
+			// each measure compares the color at the sample point of each level of each group ( projected on the screen ) with
+			// the level expected at its distance, computed on the CPU: one line per measure in the result. the boundaries
+			// measured at the LOD object select the levels of all groups, the boundaries measured per group select between them
+
+			import * as THREE from 'three/webgpu';
+			import { vec4 } from 'three/tsl';
+
+			import { MeshletDrawingPipeline } from 'three/addons/pipelines/MeshletDrawingPipeline.js';
+			import { VisibilityBufferDrawingPipeline } from 'three/addons/pipelines/VisibilityBufferDrawingPipeline.js';
+			import { ImpostorAtlas } from 'three/addons/utils/ImpostorAtlas.js';
+			import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+			const params = new URLSearchParams( location.search );
+			const pipelineName = params.get( 'pipeline' ) || 'meshlet';
+			const elevation = THREE.MathUtils.degToRad( parseFloat( params.get( 'elev' ) || '35' ) );
+			const transition = params.get( 'transition' ) === '1';
+			const mode = params.get( 'chain' ) === '1' ? 'chain' : ( params.get( 'mirror' ) === '1' ? 'mirror' : 'forest' );
+			const fallback = params.get( 'fallback' ) === '1';
+			const shift = params.get( 'shift' ) || '0';
+			const addLOD = params.get( 'addlod' ) === '1';
+			const move = params.get( 'move' ) === '1';
+			const shadow = params.get( 'shadow' ) === '1';
+			const spacing = parseFloat( params.get( 'spacing' ) || '10' );
+			const segments = params.get( 'detail' ) === '1' ? 8 : 1;
+			const distances = ( params.get( 'sweep' ) || params.get( 'dist' ) || '70' ).split( ',' ).map( Number );
+
+			const N = 10; // grid of N x N cells, the groups on the cells of one color of a checkerboard
+			const K = 4; // trees per group
+			const J = 2; // twigs per tree
+			const HYSTERESIS = transition === true ? 0.1 : 0;
+
+			// the levels and their distances
+
+			const levelNames = { forest: [ 'tree', 'clump', 'far' ], chain: [ 'twig', 'tree', 'clump', 'far' ], mirror: [ 'near', 'tree', 'clump' ] }[ mode ];
+			const levelDistances = { forest: [ 0, 60, 200 ], chain: [ 0, 35, 60, 200 ], mirror: [ 0, 50, 100 ] }[ mode ];
+			const instanced = { twig: true, tree: true, clump: true, far: false, near: false };
+
+			const result = document.getElementById( 'result' );
+
+			const renderer = new THREE.WebGPURenderer( { antialias: false } );
+			renderer.setPixelRatio( 1 );
+			renderer.setSize( window.innerWidth, window.innerHeight );
+			document.body.appendChild( renderer.domElement );
+
+			await renderer.init();
+
+			const pipelineOptions = { lodTransition: parseFloat( params.get( 'lodTransition' ) || '0' ), occlusionCulling: params.get( 'occlusion' ) !== '0' };
+
+			if ( pipelineName === 'meshlet' ) renderer.drawingPipeline = new MeshletDrawingPipeline( pipelineOptions );
+			if ( pipelineName === 'vb' ) renderer.drawingPipeline = new VisibilityBufferDrawingPipeline( pipelineOptions );
+
+			const grouped = pipelineName !== 'standard' && fallback === false;
+
+			const scene = new THREE.Scene();
+			scene.background = new THREE.Color( 0x000000 );
+
+			const camera = new THREE.PerspectiveCamera( 50, window.innerWidth / window.innerHeight, 0.5, 2000 );
+
+			const material = ( color ) => new THREE.MeshBasicNodeMaterial( { color } );
+
+			// the ground
+
+			const ground = new THREE.Mesh( new THREE.PlaneGeometry( 4000, 4000 ).rotateX( - Math.PI / 2 ), shadow === true ? new THREE.MeshLambertNodeMaterial( { color: 0x404040 } ) : material( 0x202020 ) );
+			ground.position.y = - 0.01;
+			ground.receiveShadow = true;
+			scene.add( ground );
+
+			if ( shadow === true ) {
+
+				renderer.shadowMap.enabled = true;
+
+				const light = new THREE.DirectionalLight( 0xffffff, 1 );
+				light.position.set( - 100, 40, 0 );
+				light.castShadow = true;
+				light.shadow.mapSize.set( 2048, 2048 );
+				light.shadow.camera.left = light.shadow.camera.bottom = - 80;
+				light.shadow.camera.right = light.shadow.camera.top = 80;
+				light.shadow.camera.far = 300;
+				scene.add( light, new THREE.AmbientLight( 0xffffff, 0.5 ) );
+
+			}
+
+			// the groups, on a checkerboard: the clumps moved by ?shift land on empty cells
+
+			const centers = [];
+
+			for ( let i = 0; i < N; i ++ ) {
+
+				for ( let j = 0; j < N; j ++ ) {
+
+					if ( ( i + j ) % 2 === 0 ) centers.push( new THREE.Vector3( ( i - ( N - 1 ) / 2 ) * spacing, 0, ( j - ( N - 1 ) / 2 ) * spacing ) );
+
+				}
+
+			}
+
+			// the place of each level in the cell of a group: the trees in the corners with their twigs on both sides, the
+			// clump in the center, the far and the near mesh in front of and behind it
+
+			const G = centers.length;
+			const treeOffsets = [[ - 3.5, - 3.5 ], [ 3.5, - 3.5 ], [ - 3.5, 3.5 ], [ 3.5, 3.5 ]];
+			const twigOffsets = [ - 0.9, 0.9 ];
+			const meshOffsets = { far: 3.5, near: - 3.5 };
+
+			const matrix = new THREE.Matrix4();
+
+			const geometries = {
+				twig: new THREE.BoxGeometry( 0.7, 0.2, 0.7, segments, 1, segments ),
+				tree: new THREE.BoxGeometry( 0.8, 0.8, 0.8, segments, segments, segments ),
+				clump: new THREE.BoxGeometry( 2.4, 0.2, 2.4, segments * 2, 1, segments * 2 )
+			};
+
+			const materials = { twig: material( 0xff00ff ), tree: material( 0xff0000 ), clump: material( 0x00ff00 ), far: material( 0x0000ff ), near: material( 0x00ffff ) };
+
+			// the samples: the point where each level of each group is seen alone, with its level, group and tree, and the half
+			// size of the level around it: the center of the trees, the top of the other levels
+
+			const samples = [];
+
+			const createLOD = ( origin, sample ) => {
+
+				const lod = new THREE.LOD();
+				lod.position.copy( origin );
+				lod.transition = transition;
+
+				const objects = {};
+
+				for ( const name of levelNames ) {
+
+					if ( instanced[ name ] === false ) {
+
+						const boxes = centers.map( ( center ) => geometries.clump.clone().translate( center.x, 0.1, center.z + meshOffsets[ name ] ) );
+
+						objects[ name ] = new THREE.Mesh( mergeGeometries( boxes ), materials[ name ] );
+
+						if ( sample === true ) for ( let g = 0; g < G; g ++ ) samples.push( { level: name, group: g, tree: 0, size: 0.9, position: new THREE.Vector3( centers[ g ].x, 0.2, centers[ g ].z + meshOffsets[ name ] ) } );
+
+					} else if ( name === 'clump' ) {
+
+						objects.clump = new THREE.InstancedMesh( geometries.clump, materials.clump, G + ( fallback === true ? 1 : 0 ) );
+
+						for ( let g = 0; g < G; g ++ ) {
+
+							objects.clump.setMatrixAt( g, matrix.makeTranslation( centers[ g ].x, 0.1, centers[ g ].z ) );
+
+							if ( sample === true ) samples.push( { level: 'clump', group: g, tree: 0, size: 0.9, position: new THREE.Vector3( centers[ g ].x, 0.2, centers[ g ].z ) } );
+
+						}
+
+						// the clump making the counts of the levels not multiples, out of the view
+
+						if ( fallback === true ) objects.clump.setMatrixAt( G, matrix.makeTranslation( 5000, 0, 5000 ) );
+
+					} else {
+
+						const twig = name === 'twig';
+						const count = twig === true ? J : 1;
+
+						objects[ name ] = new THREE.InstancedMesh( geometries[ name ], materials[ name ], G * K * count );
+
+						for ( let g = 0; g < G; g ++ ) {
+
+							for ( let t = 0; t < K; t ++ ) {
+
+								for ( let w = 0; w < count; w ++ ) {
+
+									const [ x, z ] = treeOffsets[ t ];
+									const position = new THREE.Vector3( centers[ g ].x + x + ( twig === true ? twigOffsets[ w ] : 0 ), twig === true ? 0.1 : 0.4, centers[ g ].z + z );
+
+									objects[ name ].setMatrixAt( ( g * K + t ) * count + w, matrix.makeTranslation( position ) );
+
+									if ( sample === true ) samples.push( { level: name, group: g, tree: t, size: twig === true ? 0.25 : 0.3, position: position.clone().setY( twig === true ? 0.2 : 0.4 ) } );
+
+								}
+
+							}
+
+						}
+
+					}
+
+					objects[ name ].castShadow = true;
+
+					lod.addLevel( objects[ name ], levelDistances[ levelNames.indexOf( name ) ], HYSTERESIS );
+
+				}
+
+				scene.add( lod );
+
+				return { lod, objects };
+
+			};
+
+			const { lod, objects } = createLOD( new THREE.Vector3(), true );
+			const { tree: trees, clump: clumps } = objects;
+
+			if ( params.get( 'impostor' ) === '1' && renderer.drawingPipeline.setImpostor !== undefined ) {
+
+				const atlas = new ImpostorAtlas( new THREE.Mesh( trees.geometry, trees.material ) );
+				atlas.screenRadius = parseFloat( params.get( 'radius' ) || '6' );
+
+				// the impostors are yellow
+
+				atlas.material = new THREE.MeshBasicNodeMaterial( { colorNode: vec4( 1, 1, 0, atlas.sample( 'albedo' ).a ), alphaTest: 0.5 } );
+
+				renderer.drawingPipeline.setImpostor( trees, atlas );
+
+			}
+
+			// the boundary before each level is measured per group if both levels are instanced, at the instance of the
+			// coarser level: the clump of the group or the tree. the other boundaries are measured at the LOD object
+
+			const isGrouped = ( b ) => grouped === true && instanced[ levelNames[ b - 1 ] ] === true && instanced[ levelNames[ b ] ] === true;
+
+			const getDistances = ( group, tree ) => {
+
+				const lodDistance = camera.position.distanceTo( lod.position );
+
+				return levelNames.map( ( name, b ) => {
+
+					if ( b === 0 || isGrouped( b ) === false ) return lodDistance;
+
+					const mesh = objects[ name ];
+					const index = name === 'clump' ? group : group * K + tree;
+					const position = new THREE.Vector3().setFromMatrixPosition( new THREE.Matrix4().fromArray( mesh.instanceMatrix.array, index * 16 ) ).applyMatrix4( mesh.matrixWorld );
+
+					return camera.position.distanceTo( position );
+
+				} );
+
+			};
+
+			// the level of a set of crossed boundaries: the boundaries measured at the LOD object select the levels between
+			// them, the grouped boundaries select one of these levels
+
+			const getLevel = ( crossed ) => {
+
+				let low = 0;
+
+				for ( let b = 1; b < levelNames.length; b ++ ) if ( isGrouped( b ) === false && crossed[ b ] === true ) low = b;
+
+				let level = low;
+
+				for ( let b = low + 1; b < levelNames.length && isGrouped( b ) === true; b ++ ) if ( crossed[ b ] === true ) level = b;
+
+				return level;
+
+			};
+
+			// the expected level, and the levels accepted inside of transition bands: each boundary in its band can be on
+			// both sides
+
+			const getExpected = ( group, tree ) => {
+
+				const measured = getDistances( group, tree );
+				const crossed = [ false ];
+				const banded = [];
+
+				let ambiguous = false;
+
+				for ( let b = 1; b < levelNames.length; b ++ ) {
+
+					const distance = levelDistances[ b ];
+
+					crossed.push( measured[ b ] >= distance );
+
+					if ( Math.abs( measured[ b ] - distance ) < 0.05 ) ambiguous = true;
+					if ( HYSTERESIS > 0 && measured[ b ] >= distance * ( 1 - HYSTERESIS ) && measured[ b ] < distance ) banded.push( b );
+
+				}
+
+				const accepted = new Set();
+
+				for ( let mask = 0; mask < ( 1 << banded.length ); mask ++ ) {
+
+					const combination = crossed.slice();
+
+					banded.forEach( ( b, i ) => combination[ b ] = ( mask & ( 1 << i ) ) !== 0 );
+
+					accepted.add( getLevel( combination ) );
+
+				}
+
+				return { level: getLevel( crossed ), accepted, ambiguous, inBand: accepted.size > 1 };
+
+			};
+
+			// the color at the sample points
+
+			const canvas = document.createElement( 'canvas' );
+			const context = canvas.getContext( '2d', { willReadFrequently: true } );
+
+			const classify = ( r, g, b ) => {
+
+				r = r > 128; g = g > 128; b = b > 128;
+
+				if ( r && g && ! b ) return 'tree'; // impostor
+				if ( r && ! g && b ) return 'twig';
+				if ( g && b && ! r ) return 'near';
+				if ( r && ! g && ! b ) return 'tree';
+				if ( g && ! r && ! b ) return 'clump';
+				if ( b && ! r && ! g ) return 'far';
+				return r || g || b ? 'other' : 'none';
+
+			};
+
+			const measure = () => {
+
+				const width = renderer.domElement.width, height = renderer.domElement.height;
+
+				canvas.width = width;
+				canvas.height = height;
+				context.drawImage( renderer.domElement, 0, 0 );
+
+				const data = context.getImageData( 0, 0, width, height ).data;
+
+				const toScreen = ( position, x, z, y = 0 ) => {
+
+					const point = new THREE.Vector3( position.x + x, position.y + y, position.z + z ).project( camera );
+
+					return [ ( point.x * 0.5 + 0.5 ) * width, ( - point.y * 0.5 + 0.5 ) * height, point.z ];
+
+				};
+
+				const colorAt = ( x, y ) => {
+
+					const i = ( y * width + x ) * 4;
+
+					return classify( data[ i ], data[ i + 1 ], data[ i + 2 ] );
+
+				};
+
+				// per group and tree: the levels seen at their sample points, and around them within two pixels
+
+				const seen = new Map();
+
+				for ( const sample of samples ) {
+
+					const [ sx, sy, sz ] = toScreen( sample.position, 0, 0 );
+
+					if ( sz > 1 || sx < 4 || sy < 4 || sx > width - 5 || sy > height - 5 ) continue;
+
+					// the levels smaller than a few pixels around the sample point are not checked
+
+					const size = sample.size;
+					const [ x0 ] = toScreen( sample.position, - size, 0 ), [ x1 ] = toScreen( sample.position, size, 0 );
+					const [ , y0 ] = toScreen( sample.position, 0, - size ), [ , y1 ] = toScreen( sample.position, 0, size );
+					const [ , y2 ] = toScreen( sample.position, 0, 0, - size ), [ , y3 ] = toScreen( sample.position, 0, 0, size );
+					const extent = sample.level === 'tree' ? Math.max( Math.abs( y1 - y0 ), Math.abs( y3 - y2 ) ) : Math.abs( y1 - y0 );
+
+					if ( Math.abs( x1 - x0 ) < 3 || extent < 3 ) continue;
+
+					const x = Math.round( sx - 0.5 ), y = Math.round( sy - 0.5 );
+					const color = colorAt( x, y );
+
+					let coverage = 0;
+
+					for ( let dy = - 2; dy <= 2; dy ++ ) for ( let dx = - 2; dx <= 2; dx ++ ) if ( colorAt( x + dx, y + dy ) === sample.level ) coverage ++;
+
+					// the group and the tree of the levels selected per tree, the group of the other levels
+
+					const treeIndices = sample.level === 'tree' || sample.level === 'twig' ? [ sample.tree ] : [ 0, 1, 2, 3 ];
+
+					for ( const tree of treeIndices ) {
+
+						const key = sample.group * K + tree;
+
+						let entry = seen.get( key );
+
+						if ( entry === undefined ) {
+
+							entry = { group: sample.group, tree, levels: new Set(), around: new Set(), checked: new Set(), dithered: false };
+							seen.set( key, entry );
+
+						}
+
+						entry.checked.add( sample.level );
+
+						if ( color === sample.level ) entry.levels.add( levelNames.indexOf( sample.level ) );
+						if ( coverage > 0 ) entry.around.add( levelNames.indexOf( sample.level ) );
+						if ( coverage > 0 && coverage < 25 ) entry.dithered = true;
+
+					}
+
+				}
+
+				let checked = 0, mismatches = 0, inBand = 0, bandMismatches = 0, bandHoles = 0, bandBoth = 0, ambiguous = 0;
+
+				const perLevel = levelNames.map( () => 0 );
+				const examples = [];
+
+				for ( const entry of seen.values() ) {
+
+					// only the trees whose sample points of all levels are on the screen
+
+					if ( entry.checked.size !== levelNames.length ) continue;
+
+					const expected = getExpected( entry.group, entry.tree );
+
+					if ( expected.ambiguous === true ) {
+
+						ambiguous ++;
+						continue;
+
+					}
+
+					checked ++;
+
+					const levels = [ ...entry.levels ];
+
+					if ( expected.inBand === true ) {
+
+						inBand ++;
+
+						// inside of a band: the accepted levels only, at least one of them, both while they crossfade
+
+						const around = [ ...entry.around ];
+
+						if ( around.length === 0 ) bandHoles ++;
+						else if ( around.some( ( level ) => expected.accepted.has( level ) === false ) ) bandMismatches ++;
+						else if ( around.length > 1 && entry.dithered === true ) bandBoth ++;
+
+						continue;
+
+					}
+
+					perLevel[ expected.level ] ++;
+
+					if ( levels.length !== 1 || levels[ 0 ] !== expected.level ) {
+
+						mismatches ++;
+
+						if ( examples.length < 4 ) examples.push( `g${ entry.group }t${ entry.tree } expected ${ levelNames[ expected.level ] } seen [${ levels.map( ( level ) => levelNames[ level ] ) }] d=${ getDistances( entry.group, entry.tree ).map( ( d ) => d.toFixed( 1 ) ) }` );
+
+					}
+
+				}
+
+				return { checked, mismatches, inBand, bandMismatches, bandHoles, bandBoth, ambiguous, expected: Object.fromEntries( levelNames.map( ( name, i ) => [ name, perLevel[ i ] ] ) ), examples };
+
+			};
+
+			const setCamera = ( distance ) => {
+
+				camera.position.set( 0, distance * Math.sin( elevation ), distance * Math.cos( elevation ) );
+				camera.lookAt( 0, 0, 0 );
+				camera.updateMatrixWorld();
+
+			};
+
+			// the clumps of the first half of the groups move one cell away from the camera
+
+			const shiftClumps = () => {
+
+				const half = Math.floor( G / 2 );
+
+				for ( let g = 0; g < half; g ++ ) {
+
+					const position = new THREE.Vector3( centers[ g ].x, 0.1, centers[ g ].z - spacing );
+
+					clumps.setMatrixAt( g, matrix.makeTranslation( position ) );
+
+					const sample = samples.find( ( sample ) => sample.level === 'clump' && sample.group === g );
+					sample.position.set( position.x, 0.2, position.z );
+
+				}
+
+				clumps.instanceMatrix.clearUpdateRanges();
+
+				if ( shift === '1' ) clumps.instanceMatrix.addUpdateRange( 0, half * 16 );
+
+				clumps.instanceMatrix.needsUpdate = true;
+				clumps.computeBoundingSphere();
+
+			};
+
+			// the steps: the measures, with the frames to wait before each
+
+			const steps = distances.map( ( distance, i ) => ( { distance, frames: i === 0 ? 60 : 12, action: null } ) );
+			const last = distances[ distances.length - 1 ];
+
+			if ( shift !== '0' ) steps.push( { distance: last, frames: 12, action: 'shift' } );
+			if ( addLOD === true ) steps.push( { distance: last, frames: 30, action: 'addlod' } );
+
+			const lines = [];
+
+			let step = 0;
+			let frame = 0;
+			let start = - 1;
+
+			setCamera( distances[ 0 ] );
+
+			renderer.setAnimationLoop( ( time ) => {
+
+				if ( move === true ) {
+
+					// back and forth between 20 and 260 every 6 seconds, once the pipelines are ready
+
+					if ( frame > 60 ) {
+
+						if ( start === - 1 ) start = time;
+
+						setCamera( 140 - 120 * Math.cos( ( time - start ) / 6000 * Math.PI * 2 ) );
+						result.textContent = `moving ${ frame }`;
+
+					}
+
+					frame ++;
+
+					renderer.render( scene, camera );
+
+					return;
+
+				}
+
+				renderer.render( scene, camera );
+
+				if ( ++ frame < steps[ step ].frames ) return;
+
+				const { distance, action } = steps[ step ];
+
+				lines.push( JSON.stringify( { pipeline: pipelineName, grouped, distance, action, ...measure() } ) );
+				result.textContent = lines.join( '\n' );
+
+				frame = 0;
+				step ++;
+
+				if ( step === steps.length ) {
+
+					renderer.setAnimationLoop( null );
+
+					result.textContent += '\ndone';
+
+					return;
+
+				}
+
+				if ( steps[ step ].action === 'shift' ) shiftClumps();
+				if ( steps[ step ].action === 'addlod' ) createLOD( new THREE.Vector3( 1500, 0, 0 ), false );
+
+				setCamera( steps[ step ].distance );
+
+			} );
+
+		</script>
+	</body>
+</html>

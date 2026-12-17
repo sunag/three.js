@@ -113,7 +113,9 @@
 			const GRASS_BLOCK = 4; // metres per side
 			const GRASS_SPACING = 0.15;
 			const LAWN_TILE = 2.5; // metres of the texture of the ground under the grass
-			const LAWN_SHADE = new THREE.Color( 0.66, 0.74, 0.72 ); // the ground as dark and muted as the blades
+			// the ground as dark and as green as the field of blades over it, the gaps and the shade between them included: the
+			// meadow beyond the grass and the far blades, which fade to its mean colour, look like the near grass
+			const LAWN_SHADE = new THREE.Color( 0.22, 0.41, 0.2 );
 
 			// the trees: the bark darker than the texture of ez-tree; the impostors darker and with less light through them than
 			// the meshes, whose crowns shadow themselves
@@ -212,13 +214,7 @@
 
 			async function init() {
 
-				// the buffers of the pipelines for large forests and terrains can be larger than the default limits ( 128 MB per
-				// binding ): the limits of the adapter
-
-				const adapter = await navigator.gpu.requestAdapter();
-				const requiredLimits = { maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize, maxBufferSize: adapter.limits.maxBufferSize };
-
-				renderer = new THREE.WebGPURenderer( { antialias: true, requiredLimits } );
+				renderer = new THREE.WebGPURenderer( { antialias: true } );
 				//renderer.setPixelRatio( window.devicePixelRatio );
 				renderer.setSize( window.innerWidth, window.innerHeight );
 				renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -737,10 +733,14 @@
 
 				const foliage = new FoliageMaterial( { roughness: 0.8, metalness: 0, side: THREE.DoubleSide } );
 				foliage.name = preset + ' leaves';
-				foliage.colorNode = vec4( leaf.rgb.mul( color( leaves.material.color ) ).mul( tone ).mul( mix( 0.55, 1, depth ) ).mul( mix( 0.75, 1, bottom ) ), leaf.a );
-				foliage.aoNode = mix( 0.45, 1, depth ).mul( mix( 0.8, 1, bottom ) );
+				// all of it varies over metres, much more than a leaf: per vertex, the fragments of the leaves only sample them
+				const shade = varying( tone.mul( mix( 0.55, 1, depth ) ).mul( mix( 0.75, 1, bottom ) ) );
+				const crown = varying( vec2( depth, bottom ) );
+
+				foliage.colorNode = vec4( leaf.rgb.mul( color( leaves.material.color ) ).mul( shade ), leaf.a );
+				foliage.aoNode = mix( 0.45, 1, crown.x ).mul( mix( 0.8, 1, crown.y ) );
 				foliage.normalNode = normalViewGeometry; // the normals out of the crown on both sides of the cards
-				foliage.translucencyNode = leafTranslucency( leaf.rgb ).mul( mix( 0.35, 1, depth ) );
+				foliage.translucencyNode = leafTranslucency( leaf.rgb ).mul( mix( 0.35, 1, crown.x ) );
 				foliage.alphaTest = leafMap !== null ? 0.4 : leaves.material.alphaTest;
 
 				return { geometry: plantGeometry, materials: [ bark, foliage ], height, trunkRadius: tree.options.branch.radius[ 0 ] * scale * 1.1 };
@@ -1619,13 +1619,25 @@
 
 			}
 
+			// the impostors stay set on their meshes: turning them off sets their radius to 0, which only changes a value read
+			// every frame. Removing them would change the batches drawing the meshes, built and compiled again at each toggle
+
 			function updateImpostors() {
 
 				for ( const name of [ 'Meshlet', 'Visibility Buffer' ] ) {
 
-					if ( forest !== null ) pipelines[ name ].setImpostor( forest, parameters.impostors ? impostor : null );
-					if ( shrubs !== null ) pipelines[ name ].setImpostor( shrubs, parameters.impostors ? shrubImpostor : null );
-					if ( statues !== null ) pipelines[ name ].setImpostor( statues, parameters.impostors ? statueImpostor : null );
+					if ( forest !== null ) pipelines[ name ].setImpostor( forest, impostor );
+					if ( shrubs !== null ) pipelines[ name ].setImpostor( shrubs, shrubImpostor );
+					if ( statues !== null ) pipelines[ name ].setImpostor( statues, statueImpostor );
+
+				}
+
+				for ( const atlas of [ impostor, shrubImpostor, statueImpostor ] ) {
+
+					if ( atlas === null || atlas === undefined ) continue;
+
+					atlas.screenRadius = parameters.impostors ? parameters.impostorRadius : 0;
+					atlas.shadowScreenRadius = parameters.impostors ? parameters.shadowImpostorRadius : 0;
 
 				}
 
@@ -1706,13 +1718,7 @@
 
 				} );
 
-				gui.add( parameters, 'impostorRadius', 4, 512, 1 ).name( 'Impostor radius (px)' ).onChange( value => {
-
-					impostor.screenRadius = value;
-					if ( statueImpostor !== undefined ) statueImpostor.screenRadius = value;
-					if ( shrubImpostor !== null ) shrubImpostor.screenRadius = value;
-
-				} );
+				gui.add( parameters, 'impostorRadius', 4, 512, 1 ).name( 'Impostor radius (px)' ).onChange( updateImpostors );
 
 				gui.add( parameters, 'impostorTransition', 0, 1, 0.05 ).name( 'Impostor transition' ).onChange( value => {
 
@@ -1776,13 +1782,7 @@
 
 				} );
 
-				shadowFolder.add( parameters, 'shadowImpostorRadius', 0, 128, 1 ).name( 'Impostor radius (texels)' ).onChange( ( value ) => {
-
-					impostor.shadowScreenRadius = value;
-					if ( statueImpostor !== undefined ) statueImpostor.shadowScreenRadius = value;
-					if ( shrubImpostor !== null ) shrubImpostor.shadowScreenRadius = value;
-
-				} );
+				shadowFolder.add( parameters, 'shadowImpostorRadius', 0, 128, 1 ).name( 'Impostor radius (texels)' ).onChange( updateImpostors );
 
 			}
 

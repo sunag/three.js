@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<title>three.js webgpu - test - attribute update ranges</title>
+		<meta charset="utf-8">
+		<style>
+			body { margin: 0; background: #000; color: #fff; font: 12px monospace; }
+			#result { position: absolute; top: 0; left: 0; margin: 4px; }
+		</style>
+	</head>
+	<body>
+		<pre id="result"></pre>
+
+		<script type="importmap">
+			{
+				"imports": {
+					"three": "../src/Three.WebGPU.js",
+					"three/webgpu": "../src/Three.WebGPU.js",
+					"three/tsl": "../src/Three.TSL.js",
+					"three/addons/": "./jsm/"
+				}
+			}
+		</script>
+
+		<script type="module">
+
+			// ?webgl  ?count=<instances>
+			//
+			// An instanced mesh is filled in chunks, each chunk reported with addUpdateRange() like every later write, before
+			// the mesh is rendered for the first time. The first render uploads the whole array. Then one instance is moved,
+			// twice: both updates should upload the 64 bytes of its matrix.
+			//
+			// The result counts the bytes uploaded to the GPU buffers by each render.
+
+			import * as THREE from 'three/webgpu';
+
+			const params = new URLSearchParams( location.search );
+			const COUNT = parseInt( params.get( 'count' ) || '100000' );
+			const CHUNK = 1000;
+
+			const renderer = new THREE.WebGPURenderer( { antialias: false, forceWebGL: params.has( 'webgl' ) } );
+			renderer.setPixelRatio( 1 );
+			renderer.setSize( 512, 512 );
+			document.body.appendChild( renderer.domElement );
+
+			await renderer.init();
+
+			// the bytes uploaded to the buffers of the backend
+
+			const backend = renderer.backend;
+
+			let bytes = 0, largest = 0;
+
+			const add = ( size ) => {
+
+				bytes += size;
+				largest = Math.max( largest, size );
+
+			};
+
+			if ( backend.isWebGPUBackend === true ) {
+
+				const queue = backend.device.queue;
+				const writeBuffer = queue.writeBuffer;
+
+				queue.writeBuffer = function ( buffer, bufferOffset, data, dataOffset = 0, size ) {
+
+					const elementSize = ArrayBuffer.isView( data ) && data.BYTES_PER_ELEMENT !== undefined ? data.BYTES_PER_ELEMENT : 1;
+					const length = ArrayBuffer.isView( data ) && data.BYTES_PER_ELEMENT !== undefined ? data.length : data.byteLength;
+
+					add( ( size !== undefined ? size : length - dataOffset ) * elementSize );
+
+					return writeBuffer.apply( this, arguments );
+
+				};
+
+			} else {
+
+				const gl = backend.gl;
+				const bufferData = gl.bufferData;
+				const bufferSubData = gl.bufferSubData;
+
+				gl.bufferData = function ( target, data ) {
+
+					if ( ArrayBuffer.isView( data ) ) add( data.byteLength );
+
+					return bufferData.apply( this, arguments );
+
+				};
+
+				gl.bufferSubData = function ( target, offset, data, srcOffset = 0, length ) {
+
+					add( ( length !== undefined && length !== 0 ? length : data.length - srcOffset ) * data.BYTES_PER_ELEMENT );
+
+					return bufferSubData.apply( this, arguments );
+
+				};
+
+			}
+
+			const render = () => {
+
+				bytes = 0;
+				largest = 0;
+
+				renderer.render( scene, camera );
+
+				return { bytes, largest };
+
+			};
+
+			//
+
+			const scene = new THREE.Scene();
+
+			const camera = new THREE.PerspectiveCamera( 50, 1, 0.1, 1000 );
+			camera.position.set( 0, 0, 120 );
+
+			const side = Math.ceil( Math.sqrt( COUNT ) );
+			const mesh = new THREE.InstancedMesh( new THREE.PlaneGeometry( 0.2, 0.2 ), new THREE.MeshBasicNodeMaterial( { color: 0x40a0ff } ), COUNT );
+			mesh.frustumCulled = false;
+			scene.add( mesh );
+
+			const matrix = new THREE.Matrix4();
+
+			const setInstance = ( i, z = 0 ) => {
+
+				matrix.makeTranslation( ( i % side - side / 2 ) * 0.3, ( Math.floor( i / side ) - side / 2 ) * 0.3, z );
+				mesh.setMatrixAt( i, matrix );
+
+			};
+
+			// every write reports its range, the mesh was not rendered yet
+
+			for ( let start = 0; start < COUNT; start += CHUNK ) {
+
+				const end = Math.min( start + CHUNK, COUNT );
+
+				for ( let i = start; i < end; i ++ ) setInstance( i );
+
+				mesh.instanceMatrix.addUpdateRange( start * 16, ( end - start ) * 16 );
+				mesh.instanceMatrix.needsUpdate = true;
+
+			}
+
+			const moveInstance = ( i ) => {
+
+				setInstance( i, 5 );
+
+				mesh.instanceMatrix.addUpdateRange( i * 16, 16 );
+				mesh.instanceMatrix.needsUpdate = true;
+
+			};
+
+			const created = render();
+
+			moveInstance( 0 );
+
+			const first = render();
+
+			moveInstance( 1 );
+
+			const second = render();
+
+			// both updates write one matrix: the first one must not upload more than the second
+
+			const pass = first.largest === second.largest;
+
+			document.getElementById( 'result' ).textContent = [
+				`backend: ${ backend.isWebGPUBackend === true ? 'WebGPU' : 'WebGL' }`,
+				`instances: ${ COUNT }, instanceMatrix: ${ mesh.instanceMatrix.array.byteLength } bytes`,
+				`first render:  ${ created.bytes } bytes uploaded, largest upload ${ created.largest }`,
+				`first update:  ${ first.bytes } bytes uploaded, largest upload ${ first.largest }`,
+				`second update: ${ second.bytes } bytes uploaded, largest upload ${ second.largest }`,
+				pass ? 'PASS' : `FAIL: the first update of one instance uploaded ${ first.largest } bytes, the second one ${ second.largest }`
+			].join( '\n' );
+
+		</script>
+	</body>
+</html>

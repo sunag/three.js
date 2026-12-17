@@ -29,7 +29,7 @@ import {
 	storage, uniform, uniformArray, instanceIndex, vertexIndex, varying, context as contextNode, overrideNodes, Return,
 	modelWorldMatrix, modelWorldMatrixInverse, modelNormalMatrix, modelPosition, modelViewPosition, mat3,
 	positionLocal, positionPrevious, normalLocal, transformNormal, velocity, materialColor, varyingProperty,
-	cameraViewMatrix, atomicAdd, atomicStore, atomicLoad, workgroupId, localId, floatBitsToUint, workgroupArray, workgroupBarrier, packHalf2x16, unpackHalf2x16
+	cameraViewMatrix, atomicAdd, atomicStore, atomicLoad, workgroupId, localId, floatBitsToUint, workgroupArray, workgroupBarrier, packHalf2x16, unpackHalf2x16, lodDither, lodTransitionState
 } from 'three/tsl';
 
 import { createMeshlets, ready as clusterProcessingReady, MESHLET_SIZE, MAX_LODS, CHUNK_STRIDE } from '../utils/MeshletGeometryUtils.js';
@@ -54,18 +54,11 @@ const CLUSTERS_PER_OBJECT = 8;
 const MIN_CLUSTER_BUDGET = 1 << 22;
 
 // the work queue of a batch holds the visible clusters of its objects, a budget of clusters per object and at least
-// the clusters of a number of objects. the counters of the culling are read every interval of projections, the
+// the clusters of a number of objects. the counters of the culling are read once the last read is done, the
 // budgets exceeded in the last frame grow by the growth of the culling
 
 const QUEUE_ITEMS_PER_OBJECT = 4;
 const QUEUE_MIN_OBJECTS = 64;
-const COUNTER_READBACK_INTERVAL = 30;
-
-// the occlusion culling is skipped while it culls less than this fraction of the visible clusters, the depth of its
-// first phase would cost more than it saves. it's measured again in the last projections before each read of the counters
-
-const OCCLUSION_MIN_CULLED = 0.3;
-const OCCLUSION_PROBE_PROJECTIONS = 3;
 
 // the render order offset of the draws of the first phase of the occlusion culling, which are drawn into the main view
 // before the second phase, see MeshletCulling
@@ -75,6 +68,16 @@ const FIRST_PHASE_ORDER = 10;
 // the two queues of a batch with a far material fit into the queue buffer at the smallest binding size of the devices
 
 const MAX_WORK_ITEMS = DEFAULT_MAX_BINDING_SIZE / 16 / 2;
+
+// the work items shared by the queues of a culling whose visible clusters were not measured yet. all clusters of a large
+// scene would allocate gigabytes of queues for the few frames until the first read of the counters
+
+const MAX_UNMEASURED_WORK_ITEMS = 1 << 24;
+
+// the work items of a queue whose visible clusters were not measured yet: all clusters of its objects up to this
+// budget, so a single render like a shadow map isn't incomplete. the measures grow it up to MAX_WORK_ITEMS
+
+const UNMEASURED_QUEUE_BUDGET = 1 << 20;
 
 // the largest factor of the threshold of the level of detail while the visible clusters exceed the buffers
 
@@ -99,6 +102,12 @@ const BATCH_STRIDE = 4;
 const GEOMETRY_LOD_ROW = 2;
 const GEOMETRY_STRIDE = GEOMETRY_LOD_ROW + MAX_LODS;
 
+// the rows of a distance range of a level of a LOD object in the table of the ranges, which follows the levels of the
+// slots: [ position of the LOD object, distance of the far material ], [ near, end of the near band, start of the far
+// band, far ] and the same distances of the nearest boundaries measured at the LOD object, see MeshletDrawingPipeline#_projectLOD()
+
+const RANGE_STRIDE = 3;
+
 // the levels of detail of a geometry are a hierarchy of clusters, flagged in the number of levels
 
 const HIERARCHY_BIT = 256;
@@ -117,6 +126,10 @@ const CULLED = 255;
 const LOD_MASK = 255;
 const OCCLUDED = 256;
 const FAR = 512;
+
+// the batches with a dither queue have no far material: the bit of the far material marks the levels of LOD objects fading in
+
+const FADE_IN = FAR;
 const TRANSITION_SHIFT = 10;
 const TRANSITION_MASK = 63;
 const CHUNK_MASK = 0xffffff;
@@ -149,22 +162,33 @@ const UNSUPPORTED_NODES = [
 
 const _size = /*@__PURE__*/ new Vector2();
 const _vector4 = /*@__PURE__*/ new Vector4();
-const _cameraPosition = /*@__PURE__*/ new Vector3();
 
-// the distance range of objects which are not levels of LOD objects
+// the distance of the boundaries of the first and the last level of LOD objects
 
 const NO_LEVEL_DISTANCE = 3.4e38;
-const NO_LEVEL_NEAR = Math.fround( - NO_LEVEL_DISTANCE );
-const NO_LEVEL_FAR = Math.fround( NO_LEVEL_DISTANCE );
 const _objectWorld = /*@__PURE__*/ new Float32Array( 16 );
+const _sphere = /*@__PURE__*/ new Float32Array( 4 );
+const _levelNear = /*@__PURE__*/ new Vector3();
+const _levelFar = /*@__PURE__*/ new Vector3();
 const IDENTITY_MATRIX = /*@__PURE__*/ new Float32Array( [ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 ] );
-const EMPTY_HISTORY = { transform: [], object: [] };
+
+// the update ranges of the last versions of the instanced attributes, see logChanges()
+const _changeLogs = /*@__PURE__*/ new WeakMap();
+const CHANGE_LOG_SIZE = 16;
+const EMPTY_HISTORY = { transform: [], object: [], revived: [] };
+
+// the level of the slots of the objects removed from a static bundle group, which keep their slots until other objects
+// take them, see keepSlots(). its distances select no level
+const DEAD_LEVEL = {
+	position: /*@__PURE__*/ new Vector3(), near: NO_LEVEL_DISTANCE, far: NO_LEVEL_DISTANCE, nearEnd: NO_LEVEL_DISTANCE, farStart: NO_LEVEL_DISTANCE, switchDistance: NO_LEVEL_DISTANCE, farMaterial: null,
+	object: null, nearGrouped: false, farMesh: null, farGroup: 0, gateNear: NO_LEVEL_DISTANCE, gateNearEnd: NO_LEVEL_DISTANCE, gateFarStart: NO_LEVEL_DISTANCE, gateFar: NO_LEVEL_DISTANCE, transition: false
+};
 const EMPTY_NODES = [];
 
 // the slots written by an upload: slots closer than the gap are uploaded in one range, too many ranges in one range
 
 const RANGE_GAP = 32;
-const MAX_UPDATE_RANGES = 64;
+const MAX_UPDATE_RANGES = 256;
 
 // the instance index of the draws, a distinct node from the instance index of materials, which is
 // replaced by the index of the drawn instance of an instanced mesh
@@ -176,24 +200,48 @@ const drawInstanceIndex = /*@__PURE__*/ new IndexNode( IndexNode.INSTANCE );
 const swizzle = ( node, itemSize ) => itemSize === 1 ? node.x : itemSize === 2 ? node.xy : itemSize === 3 ? node.xyz : node;
 
 /**
- * Returns the screen-door dither mask of a crossfade: the coverage of the coarser representation is stored in the
- * transition bits, the finer one draws the complementary pixels. A coverage of zero draws all pixels.
+ * Returns the crossfade state of a work item, the value of `lodTransitionState` for the materials: the coverage of
+ * the coarser representation is stored in the transition bits, the finer one fades out. A coverage of zero is drawn alone.
  *
  * @private
  * @param {Node<uint>} transition - The packed transition of the work item.
  * @param {Node<bool>} coarse - Whether the coarser representation is drawn.
- * @return {Node<bool>} Whether the pixel is drawn.
+ * @return {Node<float>} The crossfade state.
  */
-const createDitherMask = ( transition, coarse ) => Fn( () => {
+const createTransitionState = ( transition, coarse ) => {
 
 	const coverage = transition.shiftRight( COVERAGE_SHIFT ).bitAnd( TRANSITION_MASK );
-	const pixel = floor( screenCoordinate.xy );
-	const noise = fract( fract( pixel.dot( vec2( 0.06711056, 0.00583715 ) ) ).mul( 52.9829189 ) );
 	const threshold = float( coverage ).div( TRANSITION_MASK );
 
-	return coverage.equal( 0 ).or( select( coarse, noise.lessThan( threshold ), noise.greaterThanEqual( threshold ) ) );
+	return select( coverage.equal( 0 ), float( 1 ), select( coarse, threshold, threshold.sub( 1 ) ) );
 
-} )();
+};
+
+/**
+ * Returns the screen-door dither mask of a crossfade, `lodDither()` of the given crossfade state.
+ *
+ * @private
+ * @param {Node<float>} state - The crossfade state.
+ * @return {Node<bool>} Whether the pixel is drawn.
+ */
+const createDitherMask = ( state ) => overrideNodes( [[ lodTransitionState, state ]], lodDither() );
+
+/**
+ * Returns the dither mask of a crossfade of the given progress, the same mask as the levels of LOD objects drawn
+ * by the batches: complementary to them for objects which crossfade outside of the culling, like the instances
+ * of a pool selected by the application.
+ *
+ * @param {Node<float>} amount - The progress of the crossfade, the coverage of the coarse side.
+ * @param {Node<bool>} coarse - Whether the coarse side ( fading in ) is drawn.
+ * @return {Node<bool>} Whether the pixel is drawn.
+ */
+const createTransitionMask = ( amount, coarse ) => {
+
+	const coverage = select( amount.greaterThan( 0 ), clamp( uint( ceil( amount.mul( TRANSITION_MASK ) ) ), uint( 1 ), uint( TRANSITION_MASK ) ), uint( 0 ) );
+
+	return createDitherMask( createTransitionState( coverage.shiftLeft( COVERAGE_SHIFT ), coarse ) );
+
+};
 
 let _pulledPositionAttribute = null;
 
@@ -905,6 +953,7 @@ class MeshletCulling {
 	 * @param {number} capacity.clusters - The maximum number of clusters of the visible objects of all batches in a frame.
 	 * @param {number} capacity.visibility - The maximum number of clusters of all objects, for the occlusion culling.
 	 * @param {number} capacity.chunks - The maximum number of clusters of all geometries.
+	 * @param {number} capacity.ranges - The maximum number of distance ranges of levels of LOD objects.
 	 * @param {Object} parameters - The configuration parameter.
 	 * @param {boolean} parameters.shadow - Whether the culling draws the shadow casters of a shadow pass.
 	 * @param {?Object} parameters.occlusion - The occlusion data of the view, if the clusters are occlusion culled.
@@ -912,8 +961,10 @@ class MeshletCulling {
 	 * @param {?Object} parameters.view - The view of the render list.
 	 * @param {boolean} [parameters.split=false] - Whether the clusters of the first phase of the occlusion culling can be drawn
 	 * into the main view, see rescueNodes.
+	 * @param {boolean} [parameters.mvp=false] - Whether the view projections of the world matrices are stored for the batches
+	 * reading them, like the software rasterizer of the visibility buffer.
 	 */
-	constructor( capacity, { shadow, occlusion, boundsNode, view, split = false } ) {
+	constructor( capacity, { shadow, occlusion, boundsNode, view, split = false, mvp = false } ) {
 
 		this.capacity = capacity;
 		this.shadow = shadow;
@@ -921,6 +972,7 @@ class MeshletCulling {
 		this.boundsNode = boundsNode;
 		this.view = view;
 		this.split = split && occlusion !== null;
+		this.mvp = mvp;
 
 		// the compute nodes of the second phase in the main view, dispatched by the first draw after the first phase, see rescue()
 
@@ -939,6 +991,10 @@ class MeshletCulling {
 		this.batchEnd = 0;
 		this.geometryEnd = 0;
 		this.geometryIndices = new WeakMap();
+		this.rangeEnd = 0;
+		this.rangeIndices = new WeakMap();
+		this.rangeList = []; // the range of each index, see freeRanges()
+		this.freeRangeIndices = [];
 
 		// the world matrices are followed by the matrices of the previous frame, for the velocity of temporal effects
 
@@ -952,8 +1008,8 @@ class MeshletCulling {
 		this.historyOffset = uniform( 0, 'uint' );
 		this.tableOffset = uniform( 0, 'uint' );
 		this.geometryOffset = uniform( 0, 'uint' );
+		this.rangeOffset = uniform( 0, 'uint' );
 		this.prepassArgsBase = uniform( 0, 'uint' );
-		this.occludedCounter = uniform( 0, 'uint' );
 		this.maxClusters = uniform( 0, 'uint' );
 
 		// the buffers are allocated for the capacity and replaced by resize(), the nodes reading them and the batches stay valid
@@ -961,14 +1017,15 @@ class MeshletCulling {
 		this.allocate( capacity );
 
 		// the data of the objects: the world matrix, the bounding sphere ( w: the maximum scale, negative if the scale is
-		// not uniform ), the level of LOD objects ( the position of the LOD object, the distance range and the distance of
-		// the far material ) and the view projection of the world matrix. the batches of the groups of the same objects
-		// share the data of the objects, each batch has its own slots of the culling
+		// not uniform ), the level of LOD objects ( the positions where its near and its far distance are measured, the
+		// distance range, the transition bands and the distance of the far material ) and the view projection of the world
+		// matrix, if a batch reads it. the batches of the groups of the same objects share the data of the objects, each
+		// batch has its own slots of the culling
 
 		const instanceWorld = storage( this.worldAttribute, 'mat4' ).toReadOnly();
 		const instanceBounds = storage( this.boundsAttribute, 'vec4' ).toReadOnly();
 		const instanceLevel = storage( this.levelAttribute, 'vec4' ).toReadOnly();
-		const instanceMvp = storage( this.mvpAttribute, 'mat4' );
+		const instanceMvp = mvp === true ? storage( this.mvpAttribute, 'mat4' ) : null;
 
 		// the world matrices and bounds written on the GPU, by the batches of instanced meshes
 
@@ -1004,7 +1061,7 @@ class MeshletCulling {
 		const geometryRow = ( geometry, index ) => chunkPool.element( geometry.mul( GEOMETRY_STRIDE ).add( index ).add( this.geometryOffset ) );
 		const geometryRowBits = ( geometry, index ) => floatBitsToUint( geometryRow( geometry, index ) );
 
-		// the counters: the clusters, then the near and the far queue of each batch and the clusters culled by the occlusion
+		// the counters: the clusters, then the near and the far queue of each batch
 
 		const counters = storage( this.countersAttribute, 'uint' ).toAtomic();
 		const countersRead = storage( this.countersAttribute, 'uint' ).toReadOnly();
@@ -1037,11 +1094,12 @@ class MeshletCulling {
 
 		this.bufferNodes = [
 			[ instanceWorld, 'worldAttribute' ], [ this.worldWrite, 'worldAttribute' ], [ instanceBounds, 'boundsAttribute' ], [ this.boundsWrite, 'boundsAttribute' ],
-			[ instanceLevel, 'levelAttribute' ], [ instanceMvp, 'mvpAttribute' ], [ instanceRecord, 'recordAttribute' ], [ chunkPool, 'chunkAttribute' ],
+			[ instanceLevel, 'levelAttribute' ], [ instanceRecord, 'recordAttribute' ], [ chunkPool, 'chunkAttribute' ],
 			[ counters, 'countersAttribute' ], [ countersRead, 'countersAttribute' ], [ workQueue, 'queueAttribute' ], [ clusterOwner, 'clusterOwnerAttribute' ],
 			[ args, 'argsAttribute' ], [ this.instanceRecordRead, 'recordAttribute' ]
 		];
 
+		if ( instanceMvp !== null ) this.bufferNodes.push( [ instanceMvp, 'mvpAttribute' ] );
 		if ( clusterVisibility !== null ) this.bufferNodes.push( [ clusterVisibility, 'visibilityAttribute' ] );
 
 		// the view
@@ -1049,13 +1107,17 @@ class MeshletCulling {
 		this.projScreenMatrix = uniform( new Matrix4() );
 		this.frustumPlanes = uniformArray( [ new Vector4(), new Vector4(), new Vector4(), new Vector4(), new Vector4(), new Vector4() ], 'vec4' );
 		this.cameraPosition = uniform( new Vector3() );
-		this.cameraZoom = uniform( 1.0 );
 		this.viewSize = uniform( new Vector2() );
 
 		// the depth of perspective views as the distance to the far plane, x + y / w with the w of the clip position: the
 		// z of the clip position doesn't separate distant surfaces with the precision of floats
 
 		this.farDepth = uniform( new Vector2() );
+
+		// the view selecting the levels of LOD objects: the camera, or the camera of the view in shadow passes
+
+		this.levelPosition = uniform( new Vector3() );
+		this.levelZoom = uniform( 1.0 );
 
 		// the view selecting the level of detail, orthographic views select it independent of the distance
 
@@ -1074,7 +1136,7 @@ class MeshletCulling {
 
 		this.transitionScreenRadius = uniform( 0.0 );
 
-		const { projScreenMatrix, frustumPlanes, cameraPosition, cameraZoom, lodPosition, lodScale, lodPerspective, lodThreshold, minScreenRadius, coarseScreenRadius } = this;
+		const { projScreenMatrix, frustumPlanes, cameraPosition, levelPosition, levelZoom, lodPosition, lodScale, lodPerspective, lodThreshold, minScreenRadius, coarseScreenRadius } = this;
 
 		// the bounding sphere of the drawn positions: the positions can be deformed by the render call, like a curved
 		// world, the culling tests the deformed bounds. the level of detail is selected by the real bounds
@@ -1129,7 +1191,6 @@ class MeshletCulling {
 				// the transform, the scale and the level of the object, shared by the batches of the groups of the object
 
 				const data = rowBits( batch, 1 ).x.add( local ).toVar();
-				const dataFar = instanceLevel.element( data.mul( 2 ).add( 1 ) );
 				const matrixWorld = instanceWorld.element( data ).toVar();
 
 				// the scale of the object and the margin of positions deformed by its position node, see MeshletBatch
@@ -1154,12 +1215,66 @@ class MeshletCulling {
 
 				} );
 
-				// the level of a LOD object is selected by the distance of the camera to the LOD object, like LOD.update()
+				// the level of a LOD object is selected by the distance of the camera to the LOD object, like LOD.update(). the
+				// slot holds the positions where the near and the far distance of the level are measured, the LOD object or the
+				// group of the instance ( see getLevelGroup() ), and the index of the distance range of the level in the table
+				// of the ranges, 0 if the object is not a level: the other objects read the first row only
 
-				const levelData = instanceLevel.element( data.mul( 2 ) );
-				const levelDistance = distance( cameraPosition, levelData.xyz ).div( cameraZoom ).toVar();
+				const levelNear = instanceLevel.element( data.mul( 2 ) ).toVar();
+				const levelRange = uint( levelNear.w ).toVar();
+				const levelAmount = float( 0 ).toVar();
+				const levelFadeIn = bool( false ).toVar();
+				const levelFar = bool( false ).toVar();
 
-				If( levelDistance.lessThan( levelData.w ).or( levelDistance.greaterThanEqual( dataFar.x ) ), () => {
+				If( levelRange.greaterThan( 0 ), () => {
+
+					const rangeRow = this.rangeOffset.add( levelRange.sub( 1 ).mul( RANGE_STRIDE ) ).toVar();
+					const rangeLOD = instanceLevel.element( rangeRow );
+					const range = instanceLevel.element( rangeRow.add( 1 ) ).toVar();
+					const gate = instanceLevel.element( rangeRow.add( 2 ) ).toVar();
+
+					const nearDistance = distance( levelPosition, levelNear.xyz ).div( levelZoom ).toVar();
+					const farDistance = distance( levelPosition, instanceLevel.element( data.mul( 2 ).add( 1 ) ).xyz ).div( levelZoom ).toVar();
+					const lodDistance = distance( levelPosition, rangeLOD.xyz ).div( levelZoom ).toVar();
+
+					// the level is drawn inside of its range, and inside of the nearest boundaries measured at the LOD object for
+					// the levels whose boundaries are measured per group: the LOD object shows one level per group
+
+					If( nearDistance.lessThan( range.x ).or( farDistance.greaterThanEqual( range.w ) ).or( lodDistance.lessThan( gate.x ) ).or( lodDistance.greaterThanEqual( gate.w ) ), () => {
+
+						visible.assign( false );
+
+					} );
+
+					// the levels of LOD objects with transitions crossfade in the bands before the distances of the levels: the
+					// level fades in up to its distance ( y ) and out from the band of the next level ( z ), see LOD.transition.
+					// the objects of batches without a dither queue switch halfway
+
+					const nearFade = select( nearDistance.lessThan( range.y ), nearDistance.sub( range.x ).div( range.y.sub( range.x ) ), float( 1 ) );
+					const gateNearFade = select( lodDistance.lessThan( gate.y ), lodDistance.sub( gate.x ).div( gate.y.sub( gate.x ) ), float( 1 ) );
+					const fadeIn = min( nearFade, gateNearFade ).toVar();
+
+					If( fadeIn.lessThan( 1 ), () => {
+
+						levelFadeIn.assign( true );
+						levelAmount.assign( fadeIn );
+
+					} ).Else( () => {
+
+						const farFade = select( farDistance.greaterThan( range.z ), farDistance.sub( range.z ).div( range.w.sub( range.z ) ), float( 0 ) );
+						const gateFarFade = select( lodDistance.greaterThan( gate.z ), lodDistance.sub( gate.z ).div( gate.w.sub( gate.z ) ), float( 0 ) );
+
+						levelAmount.assign( max( farFade, gateFarFade ) );
+
+					} );
+
+					// the far material beyond the switch distance, merged levels are not grouped
+
+					levelFar.assign( lodDistance.greaterThanEqual( rangeLOD.w ) );
+
+				} );
+
+				If( flags.bitAnd( FLAG_DITHER ).equal( uint( 0 ) ).and( levelAmount.greaterThan( 0 ) ).and( levelFadeIn.equal( levelAmount.lessThan( 0.5 ) ) ), () => {
 
 					visible.assign( false );
 
@@ -1224,7 +1339,7 @@ class MeshletCulling {
 					const lodCount = min( geometryLevels.x.bitAnd( LOD_COUNT_MASK ), uint( batchGeometry.z ) ).toVar();
 					const hierarchy = geometryLevels.x.bitAnd( HIERARCHY_BIT ).notEqual( uint( 0 ) );
 
-					instanceMvp.element( data ).assign( projScreenMatrix.mul( matrixWorld ) );
+					if ( instanceMvp !== null ) instanceMvp.element( data ).assign( projScreenMatrix.mul( matrixWorld ) );
 
 					If( hierarchy, () => {
 
@@ -1327,7 +1442,7 @@ class MeshletCulling {
 					// crossfade into the next level before it reaches the threshold, clamped to half the
 					// error gap between the two levels so adjacent transitions cannot overlap
 
-					If( hierarchy.not().and( flags.bitAnd( FLAG_DITHER ).notEqual( uint( 0 ) ) ).and( this.lodTransition.greaterThan( 0 ) ).and( impostorAmount.equal( 0 ) ).and( lodLevel.add( 1 ).lessThan( lodCount ) ).and( screenRadius.greaterThanEqual( coarseScreenRadius ) ).and( screenRadius.greaterThanEqual( this.transitionScreenRadius ) ), () => {
+					If( hierarchy.not().and( flags.bitAnd( FLAG_DITHER ).notEqual( uint( 0 ) ) ).and( this.lodTransition.greaterThan( 0 ) ).and( impostorAmount.equal( 0 ) ).and( levelAmount.equal( 0 ) ).and( lodLevel.add( 1 ).lessThan( lodCount ) ).and( screenRadius.greaterThanEqual( coarseScreenRadius ) ).and( screenRadius.greaterThanEqual( this.transitionScreenRadius ) ), () => {
 
 						const next = geometryRow( geometryIndex, lodLevel.add( GEOMETRY_LOD_ROW + 1 ) );
 						const current = geometryRow( geometryIndex, lodLevel.add( GEOMETRY_LOD_ROW ) );
@@ -1353,9 +1468,24 @@ class MeshletCulling {
 
 					} );
 
+					// the crossfade of the levels of a LOD object: the progress is the coverage of the level fading in, the
+					// coarse side of the dither mask ( see the cluster culling ), the level fading out draws the other pixels
+
+					If( flags.bitAnd( FLAG_DITHER ).notEqual( uint( 0 ) ).and( levelAmount.greaterThan( 0 ) ).and( impostorAmount.equal( 0 ) ), () => {
+
+						transition.assign( clamp( uint( ceil( levelAmount.mul( TRANSITION_MASK ) ) ), uint( 1 ), uint( TRANSITION_MASK ) ) );
+
+						If( levelFadeIn, () => {
+
+							lodLevel.assign( lodLevel.bitOr( FADE_IN ) );
+
+						} );
+
+					} );
+
 					// the far material beyond the switch distance
 
-					If( flags.bitAnd( FLAG_FAR ).notEqual( uint( 0 ) ).and( levelDistance.greaterThanEqual( dataFar.y ) ), () => {
+					If( flags.bitAnd( FLAG_FAR ).notEqual( uint( 0 ) ).and( levelFar ), () => {
 
 						lodLevel.assign( lodLevel.bitOr( FAR ) );
 
@@ -1487,11 +1617,19 @@ class MeshletCulling {
 			const fineCount = uint( geometryRow( geometryIndex, lodLevel.add( GEOMETRY_LOD_ROW ) ).y ).div( MESHLET_SIZE );
 			const hierarchy = geometryLevels.x.bitAnd( HIERARCHY_BIT ).notEqual( uint( 0 ) );
 
-			If( transition.greaterThan( 0 ).and( chunk.greaterThanEqual( fineCount ) ).and( hierarchy.not() ), () => {
+			If( transition.greaterThan( 0 ), () => {
 
-				chunk.subAssign( fineCount );
-				lodLevel.addAssign( 1 );
-				coarse.assign( true );
+				// a level of a LOD object fading in draws the coarse side, like the next level of the clusters
+
+				coarse.assign( record.y.bitAnd( FADE_IN ).notEqual( uint( 0 ) ).and( uint( batchGeometry.w ).bitAnd( FLAG_DITHER ).notEqual( uint( 0 ) ) ) );
+
+				If( chunk.greaterThanEqual( fineCount ).and( hierarchy.not() ), () => {
+
+					chunk.subAssign( fineCount );
+					lodLevel.addAssign( 1 );
+					coarse.assign( true );
+
+				} );
 
 			} );
 
@@ -1523,17 +1661,7 @@ class MeshletCulling {
 
 						If( coarse.not(), () => {
 
-							If( clusterVisibility.element( visibilityIndex ).notEqual( lodLevel.add( 1 ) ), () => {
-
-								atomicAdd( counters.element( this.occludedCounter ), 1 );
-
-							} );
-
 							clusterVisibility.element( visibilityIndex ).assign( uint( 0 ) );
-
-						} ).Else( () => {
-
-							atomicAdd( counters.element( this.occludedCounter ), 1 );
 
 						} );
 
@@ -1643,19 +1771,7 @@ class MeshletCulling {
 
 						if ( phase === 'second' ) {
 
-							If( chunkVisible, () => {
-
-								const occluded = isOccluded( projScreenMatrix, chunkCullBounds );
-
-								If( occluded.not(), enqueue );
-
-								If( occluded, () => {
-
-									atomicAdd( counters.element( this.occludedCounter ), 1 );
-
-								} );
-
-							} );
+							If( chunkVisible.and( isOccluded( projScreenMatrix, chunkCullBounds ).not() ), enqueue );
 
 						}
 
@@ -1685,14 +1801,6 @@ class MeshletCulling {
 							const occluded = isOccluded( projScreenMatrix, chunkCullBounds );
 
 							If( occluded.not().and( wasVisible.not() ), enqueue );
-
-							// the clusters which would be drawn without the occlusion culling
-
-							If( occluded.and( wasVisible.not() ), () => {
-
-								atomicAdd( counters.element( this.occludedCounter ), 1 );
-
-							} );
 
 							clusterVisibility.element( visibilityIndex ).assign( select( occluded, uint( 0 ), visibilityValue ) );
 
@@ -1753,7 +1861,6 @@ class MeshletCulling {
 
 			this.cullNodes = [ computeReset, computeCull, computeClusterArgs, createClusterCull( 'all' ) ];
 			this.computeNodes = [ computeDrawArgs ];
-			this.skipOcclusionNodes = [];
 			this.rescueNodes = [];
 
 		} else {
@@ -1793,10 +1900,6 @@ class MeshletCulling {
 
 			this.rescueNodes = [ computeObjectOcclusion, computeSecondCull, computeRescueArgs ];
 
-			// the culling without the occlusion, while it culls few clusters
-
-			this.skipOcclusionNodes = [ computeReset, computeCull, computeClusterArgs, createClusterCull( 'all' ), computeDrawArgs ];
-
 			this.objectCountNodes = [ computeObjectOcclusion ];
 
 		}
@@ -1831,7 +1934,7 @@ class MeshletCulling {
 		// the buffers written only by the GPU are created from views of one buffer of zeros, the CPU doesn't keep the
 		// initial data of each buffer. the views must not be written
 
-		const zeroBuffer = new ArrayBuffer( Math.max( data * 16, capacity.queue * 4, capacity.clusters, capacity.visibility, capacity.batches * 16 + 2 ) * 4 );
+		const zeroBuffer = new ArrayBuffer( Math.max( this.mvp === true ? data * 16 : 0, capacity.queue * 4, capacity.clusters, capacity.visibility, capacity.batches * 16 + 2 ) * 4 );
 		const zeros = ( Type, length ) => new Type( zeroBuffer, 0, length );
 
 		this.capacity = capacity;
@@ -1839,7 +1942,7 @@ class MeshletCulling {
 
 		this.worldArray = new Float32Array( data * 16 * ( this.history === true ? 2 : 1 ) );
 		this.boundsArray = new Float32Array( data * 4 );
-		this.levelArray = new Float32Array( data * 8 );
+		this.levelArray = new Float32Array( data * 8 + capacity.ranges * RANGE_STRIDE * 4 );
 		this.recordArray = new Uint32Array( objects * 4 );
 		this.chunkArray = new Float32Array( capacity.chunks * CHUNK_STRIDE * 4 + capacity.batches * BATCH_STRIDE * 4 + capacity.geometries * GEOMETRY_STRIDE * 4 );
 		this.tableArray = this.chunkArray.subarray( capacity.chunks * CHUNK_STRIDE * 4, capacity.chunks * CHUNK_STRIDE * 4 + capacity.batches * BATCH_STRIDE * 4 );
@@ -1854,10 +1957,10 @@ class MeshletCulling {
 		this.worldAttribute = create( this.worldArray, 16 );
 		this.boundsAttribute = create( this.boundsArray, 4 );
 		this.levelAttribute = create( this.levelArray, 4 );
-		this.mvpAttribute = create( zeros( Float32Array, data * 16 ), 16 );
+		this.mvpAttribute = this.mvp === true ? create( zeros( Float32Array, data * 16 ), 16 ) : null;
 		this.recordAttribute = create( this.recordArray, 4 );
 		this.chunkAttribute = create( this.chunkArray, 4 );
-		this.countersAttribute = create( zeros( Uint32Array, 2 + capacity.batches * 2 ), 1 );
+		this.countersAttribute = create( zeros( Uint32Array, 1 + capacity.batches * 2 ), 1 );
 		this.queueAttribute = create( zeros( Uint32Array, capacity.queue * 4 ), 4 );
 		this.clusterOwnerAttribute = create( zeros( Uint32Array, Math.max( capacity.clusters, 1 ) ), 1 );
 		this.argsAttribute = create( zeros( Uint32Array, capacity.batches * 2 * 4 * 2 ), 4, IndirectStorageBufferAttribute );
@@ -1866,10 +1969,10 @@ class MeshletCulling {
 		this.prepassArgsOffset = capacity.batches * 2 * 4 * 4;
 
 		this.historyOffset.value = data;
+		this.rangeOffset.value = data * 2;
 		this.tableOffset.value = capacity.chunks * CHUNK_STRIDE;
 		this.geometryOffset.value = capacity.chunks * CHUNK_STRIDE + capacity.batches * BATCH_STRIDE;
 		this.prepassArgsBase.value = this.prepassArgsOffset / 4;
-		this.occludedCounter.value = 1 + capacity.batches * 2;
 		this.maxClusters.value = capacity.clusters;
 
 		if ( this.bufferNodes !== undefined ) {
@@ -1905,6 +2008,10 @@ class MeshletCulling {
 		this.batchEnd = 0;
 		this.geometryEnd = 0;
 		this.geometryIndices = new WeakMap();
+		this.rangeEnd = 0;
+		this.rangeIndices = new WeakMap();
+		this.rangeList.length = 0;
+		this.freeRangeIndices.length = 0;
 		this.batches.length = 0;
 
 		this.updateCounts();
@@ -2084,6 +2191,110 @@ class MeshletCulling {
 	}
 
 	/**
+	 * Returns the index of the given distance range in the table of the ranges, starting at `1`, or `0` if it was not added.
+	 *
+	 * @param {Object} range - The distance range of a level of a LOD object.
+	 * @return {number} The index.
+	 */
+	getRange( range ) {
+
+		const index = this.rangeIndices.get( range );
+
+		return index !== undefined ? index : 0;
+
+	}
+
+	/**
+	 * Adds a distance range of a level of a LOD object to the table of the ranges, see RANGE_STRIDE, or writes it again
+	 * if its values changed. Returns `0` if the table is full.
+	 *
+	 * @param {Object} range - The distance range.
+	 * @return {number} The index of the range, starting at `1`.
+	 */
+	addRange( range ) {
+
+		let index = this.rangeIndices.get( range );
+
+		if ( index === undefined ) {
+
+			if ( this.freeRangeIndices.length > 0 ) {
+
+				index = this.freeRangeIndices.pop();
+
+			} else {
+
+				if ( this.rangeEnd + 1 > this.capacity.ranges ) return 0;
+
+				index = ++ this.rangeEnd;
+
+			}
+
+			this.rangeIndices.set( range, index );
+			this.rangeList[ index - 1 ] = range;
+
+		}
+
+		const array = this.levelArray;
+		const base = ( this.capacity.data * 2 + ( index - 1 ) * RANGE_STRIDE ) * 4;
+		const { position } = range;
+
+		if ( array[ base ] !== Math.fround( position.x ) || array[ base + 1 ] !== Math.fround( position.y ) || array[ base + 2 ] !== Math.fround( position.z ) ||
+			array[ base + 3 ] !== Math.fround( range.switchDistance ) || array[ base + 4 ] !== Math.fround( range.near ) || array[ base + 5 ] !== Math.fround( range.nearEnd ) ||
+			array[ base + 6 ] !== Math.fround( range.farStart ) || array[ base + 7 ] !== Math.fround( range.far ) || array[ base + 8 ] !== Math.fround( range.gateNear ) ||
+			array[ base + 9 ] !== Math.fround( range.gateNearEnd ) || array[ base + 10 ] !== Math.fround( range.gateFarStart ) || array[ base + 11 ] !== Math.fround( range.gateFar ) ) {
+
+			array[ base ] = position.x;
+			array[ base + 1 ] = position.y;
+			array[ base + 2 ] = position.z;
+			array[ base + 3 ] = range.switchDistance;
+			array[ base + 4 ] = range.near;
+			array[ base + 5 ] = range.nearEnd;
+			array[ base + 6 ] = range.farStart;
+			array[ base + 7 ] = range.far;
+			array[ base + 8 ] = range.gateNear;
+			array[ base + 9 ] = range.gateNearEnd;
+			array[ base + 10 ] = range.gateFarStart;
+			array[ base + 11 ] = range.gateFar;
+
+			this.levelAttribute.addUpdateRange( base, RANGE_STRIDE * 4 );
+			this.levelAttribute.needsUpdate = true;
+
+		}
+
+		return index;
+
+	}
+
+	/**
+	 * Frees the indices of the ranges which are not in the given set, like the ranges of removed LOD objects. They are
+	 * taken by the next added ranges.
+	 *
+	 * @param {Set<Object>} ranges - The ranges in use.
+	 * @return {number} The number of freed indices.
+	 */
+	freeRanges( ranges ) {
+
+		const freeRangeIndices = this.freeRangeIndices;
+		const length = freeRangeIndices.length;
+
+		for ( let index = 1; index <= this.rangeEnd; index ++ ) {
+
+			const range = this.rangeList[ index - 1 ];
+
+			if ( range === null || ranges.has( range ) === true ) continue;
+
+			this.rangeIndices.delete( range );
+			this.rangeList[ index - 1 ] = null;
+
+			freeRangeIndices.push( index );
+
+		}
+
+		return freeRangeIndices.length - length;
+
+	}
+
+	/**
 	 * Sets the number of objects of a batch drawn in this projection.
 	 *
 	 * @param {MeshletBatch} batch - The batch.
@@ -2173,7 +2384,6 @@ class MeshletCulling {
 
 		this.projScreenMatrix.value.copy( projScreenMatrix );
 		this.cameraPosition.value.setFromMatrixPosition( camera.matrixWorld );
-		this.cameraZoom.value = camera.zoom;
 		this.viewSize.value.set( width, height );
 
 		// the projection matrix of the shaders has the precision of floats
@@ -2181,6 +2391,9 @@ class MeshletCulling {
 		const projection = camera.projectionMatrix.elements;
 
 		this.farDepth.value.set( 1 + Math.fround( projection[ 10 ] ), - projection[ 14 ] );
+
+		this.levelPosition.value.copy( lodView.levelPosition );
+		this.levelZoom.value = lodView.levelZoom;
 
 		this.lodPosition.value.copy( lodView.position );
 		this.lodScale.value = lodView.scale;
@@ -2206,7 +2419,7 @@ class MeshletCulling {
 	 */
 	dispose() {
 
-		for ( const computeNode of new Set( [ ...this.cullNodes, ...this.computeNodes, ...this.skipOcclusionNodes, ...this.rescueNodes ] ) ) computeNode.dispose();
+		for ( const computeNode of new Set( [ ...this.cullNodes, ...this.computeNodes, ...this.rescueNodes ] ) ) computeNode.dispose();
 		for ( const attribute of this.attributes ) attribute.dispose();
 
 		this.clusterDispatchAttribute.dispose();
@@ -2398,7 +2611,31 @@ class SlotRanges {
 
 		this.start = this.end = - 1;
 
-		if ( ranges.length > MAX_UPDATE_RANGES ) ranges.splice( 0, ranges.length, [ ranges[ 0 ][ 0 ], ranges[ ranges.length - 1 ][ 1 ] ] );
+		// the ranges with the smallest gaps between them are merged first: the fewest slots are uploaded again
+
+		if ( ranges.length > MAX_UPDATE_RANGES ) {
+
+			const gaps = [];
+
+			for ( let i = 1; i < ranges.length; i ++ ) gaps.push( ranges[ i ][ 0 ] - ranges[ i - 1 ][ 1 ] );
+
+			const threshold = gaps.slice().sort( ( a, b ) => a - b )[ ranges.length - MAX_UPDATE_RANGES - 1 ];
+
+			let equal = ranges.length - MAX_UPDATE_RANGES - gaps.filter( ( gap ) => gap < threshold ).length;
+			let last = 0;
+
+			for ( let i = 1; i < ranges.length; i ++ ) {
+
+				const gap = gaps[ i - 1 ];
+
+				if ( gap < threshold || ( gap === threshold && equal -- > 0 ) ) ranges[ last ][ 1 ] = ranges[ i ][ 1 ];
+				else ranges[ ++ last ] = ranges[ i ];
+
+			}
+
+			ranges.length = last + 1;
+
+		}
 
 		return ranges;
 
@@ -2428,48 +2665,189 @@ function writeBounds( array, index, e ) {
 }
 
 /**
- * Writes the distance range of an object into the levels of the culling, if it changed. The batch of the slot
- * is not changed.
+ * Returns `true` if the levels of the culling hold the given level of an object.
  *
  * @private
  * @param {Float32Array} array - The levels of the culling.
  * @param {number} index - The slot of the object.
- * @param {?Object} level - The distance range, or `null` if the object is not a level of a LOD object.
- * @return {boolean} Whether the values changed.
+ * @param {number} range - The index of the distance range in the table of the culling, `0` if the object is not a level of a LOD object.
+ * @param {?Vector3} nearPosition - The position where the near distance is measured, `null` to skip it.
+ * @param {?Vector3} farPosition - The position where the far distance is measured, `null` to skip it.
+ * @return {boolean} Whether the values are equal.
  */
-function writeLevel( array, index, level ) {
+function equalsLevel( array, index, range, nearPosition, farPosition ) {
 
 	const i = index * 8;
 
-	if ( level === null ) {
+	if ( array[ i + 3 ] !== range ) return false;
+	if ( range === 0 ) return true;
 
-		if ( array[ i + 3 ] === NO_LEVEL_NEAR && array[ i + 4 ] === NO_LEVEL_FAR && array[ i + 5 ] === NO_LEVEL_FAR ) return false;
+	if ( nearPosition !== null && ( array[ i ] !== Math.fround( nearPosition.x ) || array[ i + 1 ] !== Math.fround( nearPosition.y ) || array[ i + 2 ] !== Math.fround( nearPosition.z ) ) ) return false;
 
-		array[ i + 3 ] = NO_LEVEL_NEAR;
-		array[ i + 4 ] = NO_LEVEL_FAR;
-		array[ i + 5 ] = NO_LEVEL_FAR;
+	return farPosition === null || ( array[ i + 4 ] === Math.fround( farPosition.x ) && array[ i + 5 ] === Math.fround( farPosition.y ) && array[ i + 6 ] === Math.fround( farPosition.z ) );
 
-		return true;
+}
+
+/**
+ * Logs the update ranges of a version of an instanced attribute: the first batch which sees a version takes its
+ * ranges and clears them, like the upload of an attribute, the batches of the other passes read them from the log.
+ * A version without update ranges changed the whole attribute.
+ *
+ * @private
+ * @param {BufferAttribute} attribute - The attribute.
+ * @return {Object} The log of the attribute.
+ */
+function logChanges( attribute ) {
+
+	let log = _changeLogs.get( attribute );
+
+	if ( log === undefined ) {
+
+		log = { version: attribute.version, entries: [] };
+		_changeLogs.set( attribute, log );
 
 	}
 
-	const x = Math.fround( level.position.x );
-	const y = Math.fround( level.position.y );
-	const z = Math.fround( level.position.z );
-	const near = Math.fround( level.near );
-	const far = Math.fround( level.far );
-	const switchDistance = Math.fround( level.switchDistance );
+	if ( log.version !== attribute.version ) {
 
-	if ( array[ i ] === x && array[ i + 1 ] === y && array[ i + 2 ] === z && array[ i + 3 ] === near && array[ i + 4 ] === far && array[ i + 5 ] === switchDistance ) return false;
+		const ranges = attribute.updateRanges;
+		const itemSize = attribute.itemSize;
 
-	array[ i ] = x;
-	array[ i + 1 ] = y;
-	array[ i + 2 ] = z;
-	array[ i + 3 ] = near;
-	array[ i + 4 ] = far;
-	array[ i + 5 ] = switchDistance;
+		log.entries.push( { from: log.version, ranges: ranges.length > 0 ? ranges.map( ( range ) => [ Math.floor( range.start / itemSize ), Math.ceil( ( range.start + range.count ) / itemSize ) ] ) : null } );
+
+		if ( log.entries.length > CHANGE_LOG_SIZE ) log.entries.shift();
+
+		log.version = attribute.version;
+		attribute.clearUpdateRanges();
+
+	}
+
+	return log;
+
+}
+
+/**
+ * Returns the instances whose attributes changed since the given versions, sorted ranges of instances, or `null` if
+ * they are not known: a version without update ranges, an interleaved attribute or versions older than the log.
+ *
+ * @private
+ * @param {Array<BufferAttribute>} attributes - The instanced attributes.
+ * @param {Array<number>} versions - The versions of the attributes at the last write.
+ * @param {Array<number>} groups - The number of instances per item of each attribute.
+ * @return {?Array<Array<number>>} The ranges, the first instance and the instance after the last instance.
+ */
+function getChangedInstances( attributes, versions, groups ) {
+
+	const changed = [];
+
+	for ( let a = 0; a < attributes.length; a ++ ) {
+
+		const attribute = attributes[ a ];
+		const group = groups[ a ];
+
+		if ( attribute.version === versions[ a ] ) continue;
+		if ( attribute.isInterleavedBufferAttribute === true ) return null;
+
+		const entries = logChanges( attribute ).entries;
+		const first = entries.findIndex( ( entry ) => entry.from === versions[ a ] );
+
+		if ( first === - 1 ) return null;
+
+		for ( let e = first; e < entries.length; e ++ ) {
+
+			if ( entries[ e ].ranges === null ) return null;
+
+			for ( const range of entries[ e ].ranges ) changed.push( [ range[ 0 ] * group, range[ 1 ] * group ] );
+
+		}
+
+	}
+
+	changed.sort( ( a, b ) => a[ 0 ] - b[ 0 ] );
+
+	const merged = [];
+
+	for ( const range of changed ) {
+
+		const last = merged[ merged.length - 1 ];
+
+		if ( last !== undefined && range[ 0 ] <= last[ 1 ] ) last[ 1 ] = Math.max( last[ 1 ], range[ 1 ] );
+		else merged.push( [ range[ 0 ], range[ 1 ] ] );
+
+	}
+
+	return merged;
+
+}
+
+/**
+ * Returns the band before the distance of a level of a LOD object over which it crossfades with the previous level,
+ * the hysteresis of the level if the LOD object has transitions, see `LOD.transition`.
+ *
+ * @private
+ * @param {LOD} lod - The LOD object.
+ * @param {number} index - The index of the level.
+ * @return {number} The width of the band.
+ */
+function getTransitionBand( lod, index ) {
+
+	const level = lod.levels[ index ];
+
+	return lod.transition === true && level.hysteresis > 0 ? level.distance * Math.min( level.hysteresis, 1 ) : 0;
+
+}
+
+/**
+ * Writes the level of an object into the levels of the culling, if it changed: the positions where the distances of
+ * its range are measured and the index of the range. The batch of the slot is not changed.
+ *
+ * @private
+ * @param {Float32Array} array - The levels of the culling.
+ * @param {number} index - The slot of the object.
+ * @param {number} range - The index of the distance range in the table of the culling, `0` if the object is not a level of a LOD object.
+ * @param {?Vector3} nearPosition - The position where the near distance is measured.
+ * @param {?Vector3} farPosition - The position where the far distance is measured.
+ * @return {boolean} Whether the values changed.
+ */
+function writeLevel( array, index, range, nearPosition, farPosition ) {
+
+	if ( equalsLevel( array, index, range, nearPosition, farPosition ) === true ) return false;
+
+	const i = index * 8;
+
+	array[ i + 3 ] = range;
+
+	if ( range !== 0 ) {
+
+		array[ i ] = nearPosition.x;
+		array[ i + 1 ] = nearPosition.y;
+		array[ i + 2 ] = nearPosition.z;
+		array[ i + 4 ] = farPosition.x;
+		array[ i + 5 ] = farPosition.y;
+		array[ i + 6 ] = farPosition.z;
+
+	}
 
 	return true;
+
+}
+
+/**
+ * Returns the number of instances of the finer of two consecutive levels of a LOD object per instance of the coarser
+ * level, if the distance between them is measured per group of instances: instance `g` of the coarser level stands for
+ * the instances `g * k` to `g * k + k - 1` of the finer level, both measure the distance at instance `g` of the coarser
+ * level. Otherwise the distance is measured at the LOD object.
+ *
+ * @private
+ * @param {Object3D} finer - The finer level.
+ * @param {Object3D} coarser - The coarser level.
+ * @return {number} The number of instances per group, `0` if the levels are not grouped.
+ */
+function getLevelGroup( finer, coarser ) {
+
+	if ( finer.isInstancedMesh !== true || coarser.isInstancedMesh !== true || coarser.count === 0 || finer.count % coarser.count !== 0 ) return 0;
+
+	return finer.count / coarser.count;
 
 }
 
@@ -2694,6 +3072,8 @@ class MeshletBatch {
 	 * @param {?MeshletBatch} [parameters.source=null] - A batch of the same culling and capacity drawing the same objects, like
 	 * another group of the objects. The transforms, bounds and instance data of the objects are read from this batch, which
 	 * uploads them, instead of being stored again.
+	 * @param {?Object} [parameters.store=null] - The instance data of the objects shared with the batches of other render lists
+	 * drawing the same slots, see MeshletDrawingPipeline._getInstanceStore().
 	 * @param {number} [parameters.queueBudget=0] - The minimum number of work items of a queue of the batch, see getQueueCapacity().
 	 * @param {number} [parameters.maxChunks=clusters.maxChunks] - The maximum clusters of a single level of detail.
 	 * @param {number} [parameters.maxPairChunks=maxChunks] - The maximum clusters of an adjacent crossfaded pair of levels.
@@ -2701,7 +3081,7 @@ class MeshletBatch {
 	 * @param {?ImpostorAtlas} [parameters.impostor=null] - The impostor replacing the objects when they are small on the screen,
 	 * drawn by the {@link MeshletImpostorBatch} of the objects.
 	 */
-	constructor( clusters, material, receiveShadow, capacity, renderer, culling, { debug = false, dither = false, lodCount = MAX_LODS, view = null, depthPrepass = false, instanced = false, instanceColor = false, farMaterial = null, source = null, queueBudget = 0, maxChunks = clusters.maxChunks, maxPairChunks = maxChunks, pool = null, impostor = null } = {} ) {
+	constructor( clusters, material, receiveShadow, capacity, renderer, culling, { debug = false, dither = false, lodCount = MAX_LODS, view = null, depthPrepass = false, instanced = false, instanceColor = false, farMaterial = null, source = null, store = null, queueBudget = 0, maxChunks = clusters.maxChunks, maxPairChunks = maxChunks, pool = null, impostor = null } = {} ) {
 
 		const shadow = culling.shadow;
 
@@ -2762,8 +3142,23 @@ class MeshletBatch {
 		this.computeNodesBefore = [];
 		this.transformNode = null;
 		this.transformFrames = 0;
+		this.transformHistory = null;
 		this.unbounded = null;
 		this.transformedCount = 0;
+
+		// the instance data shared with the batches of other render lists, and its version in the last transform
+		this.store = null;
+		this.storeVersion = - 1;
+
+		// the writes of the shared instance data seen by the last write of the batch, see write()
+		this.storeWrites = - 1;
+
+		// the version of the shared slot layout and the range table of the last write, see write()
+		this.layoutVersion = - 1;
+		this.rangeTable = null;
+
+		// the matrices of the last transform of the instances, written for the slots taken by other objects, see write()
+		this.lastAttributes = null;
 
 		this.added = culling.add( this );
 
@@ -2824,7 +3219,12 @@ class MeshletBatch {
 
 		this.instanceDataStride = 1 + clusters.instancedAttributes.length + ( instanceColor === true ? 1 : 0 ) + ( deformed === true ? 1 : 0 );
 
-		const worldCapacity = history === true ? capacity * 2 : capacity;
+		// the instance data shared by the render lists has the layout of the view, with the previous matrices, which only
+		// the view writes and reads
+
+		if ( gpuTransform === true && this.source === null && store !== null && store.capacity === capacity && ( store.attribute === null || store.stride === this.instanceDataStride ) ) this.store = store;
+
+		const worldCapacity = history === true || this.store !== null ? capacity * 2 : capacity;
 
 		if ( gpuTransform === true && this.source !== null ) {
 
@@ -2836,14 +3236,25 @@ class MeshletBatch {
 
 			// one buffer stores the world matrices of the meshes, the matrices of the instances and the data of the instances,
 			// a matrix is four vec4 columns. one binding keeps the draws and the software rasterizer within the storage
-			// buffer limit of a shader stage
+			// buffer limit of a shader stage. the buffer of the shared instance data isn't owned by the batch
 
-			const instanceArray = new Float32Array( worldCapacity * 32 + capacity * stride * 4 );
+			const store = this.store;
+
+			if ( store !== null && store.attribute === null ) {
+
+				store.attribute = new StorageBufferAttribute( new Float32Array( worldCapacity * 32 + capacity * stride * 4 ), 4 );
+				store.stride = stride;
+
+			}
+
+			if ( store !== null ) store.references ++;
+
+			const instanceArray = store !== null ? store.attribute.array : new Float32Array( worldCapacity * 32 + capacity * stride * 4 );
 
 			this.objectWorldArray = instanceArray.subarray( 0, worldCapacity * 16 );
 			this.instanceLocalArray = instanceArray.subarray( worldCapacity * 16, worldCapacity * 32 );
 			this.instanceDataArray = instanceArray.subarray( worldCapacity * 32 );
-			this.instanceAttribute = createAttribute( instanceArray, 4 );
+			this.instanceAttribute = store !== null ? store.attribute : createAttribute( instanceArray, 4 );
 			this.instanceLayout = { local: worldCapacity * 16, data: worldCapacity * 32 };
 
 			const instanceRead = storage( this.instanceAttribute, 'vec4' ).toReadOnly();
@@ -2857,19 +3268,26 @@ class MeshletBatch {
 			// instances for the culling, and the previous matrices, are computed on the GPU. the matrices of the last
 			// computation are kept on the GPU, they become the previous matrices of the next computation
 
-			const objectWorldWrite = createMatrices( instanceWrite, 0 );
-			const instanceLocalWrite = createMatrices( instanceWrite, worldCapacity * 4 );
-			const instanceDataWrite = { element: ( index ) => instanceWrite.element( uint( index ).add( worldCapacity * 8 ) ) };
+			// only the view writes the previous matrices, the other render lists read the buffer they may share with it
+
+			const transformBuffer = history === true ? instanceWrite : instanceRead;
+			const objectWorldWrite = createMatrices( transformBuffer, 0 );
+			const instanceLocalWrite = createMatrices( transformBuffer, worldCapacity * 4 );
+			const instanceDataWrite = { element: ( index ) => transformBuffer.element( uint( index ).add( worldCapacity * 8 ) ) };
 			const cullingWorld = culling.worldWrite;
 			const cullingBounds = culling.boundsWrite;
 			const lastObjectWorld = history === true ? storage( createAttribute( new Float32Array( capacity * 16 ), 16 ), 'mat4' ) : null;
 			const lastInstanceLocal = history === true ? storage( createAttribute( new Float32Array( capacity * 16 ), 16 ), 'mat4' ) : null;
 
+			if ( history === true ) this.lastAttributes = { objectWorld: lastObjectWorld.value, instanceLocal: lastInstanceLocal.value };
+
 			const transformCount = uniform( 0, 'uint' );
 			const transformPreviousCount = uniform( 0, 'uint' );
+			const transformHistory = history === true ? uniform( 0, 'uint' ) : null;
 
 			this.transformCount = transformCount;
 			this.transformPreviousCount = transformPreviousCount;
+			this.transformHistory = transformHistory;
 
 			// the bounds of positions deformed by the position node are found by evaluating the node, see createDeformation()
 
@@ -2890,24 +3308,31 @@ class MeshletBatch {
 
 					if ( history === true ) {
 
-						// added instances didn't move
+						// the previous matrices change only in the frames of the changes, the deformed bounds are computed in
+						// every frame
 
-						const previous = index.add( capacity );
+						If( transformHistory.notEqual( uint( 0 ) ), () => {
 
-						If( index.lessThan( transformPreviousCount ), () => {
+							// added instances didn't move
 
-							instanceLocalWrite.assign( previous, lastInstanceLocal.element( index ) );
-							objectWorldWrite.assign( previous, lastObjectWorld.element( index ) );
+							const previous = index.add( capacity );
 
-						} ).Else( () => {
+							If( index.lessThan( transformPreviousCount ), () => {
 
-							instanceLocalWrite.assign( previous, local );
-							objectWorldWrite.assign( previous, object );
+								instanceLocalWrite.assign( previous, lastInstanceLocal.element( index ) );
+								objectWorldWrite.assign( previous, lastObjectWorld.element( index ) );
+
+							} ).Else( () => {
+
+								instanceLocalWrite.assign( previous, local );
+								objectWorldWrite.assign( previous, object );
+
+							} );
+
+							lastInstanceLocal.element( index ).assign( local );
+							lastObjectWorld.element( index ).assign( object );
 
 						} );
-
-						lastInstanceLocal.element( index ).assign( local );
-						lastObjectWorld.element( index ).assign( object );
 
 					}
 
@@ -3126,6 +3551,7 @@ class MeshletBatch {
 		this.geometryStates.length = 0;
 		this.historyRanges = EMPTY_HISTORY;
 		this.uploadedVersion = undefined;
+		this.layoutVersion = - 1;
 
 		if ( this.transformNode !== null ) this.transformFrames = this.history === true ? 2 : 1;
 
@@ -3314,6 +3740,11 @@ class MeshletBatch {
 
 		const colorNode = this.instanceColor === true ? varying( instanceData.element( instance.mul( this.instanceDataStride ).add( 1 + instancedAttributes.length ) ).xyz ) : null;
 
+		// the crossfade of the cluster, read by lodTransition and lodDither() of the materials
+
+		const transition = lodTransition !== null ? varying( lodTransition, 'vMeshletLodTransition' ) : null;
+		const state = transition !== null ? createTransitionState( transition, transition.bitAnd( COARSE_BIT ).notEqual( 0 ) ) : float( 1 );
+
 		const context = overrideNodes( [
 			[ instanceIndex, instanceIndexNode ],
 			[ modelWorldMatrix, matrixWorld ],
@@ -3321,17 +3752,11 @@ class MeshletBatch {
 			[ modelNormalMatrix, mat3( matrixWorld ).inverse().transpose() ],
 			[ modelPosition, worldPosition ],
 			[ modelViewPosition, cameraViewMatrix.mul( vec4( worldPosition, 1.0 ) ).xyz ],
-			[ velocity.previousModelWorldMatrix, previousMatrixWorld ]
+			[ velocity.previousModelWorldMatrix, previousMatrixWorld ],
+			[ lodTransitionState, state ]
 		], contextNode( { getAttribute } ) );
 
-		if ( lodTransition === null ) {
-
-			return { context, positionNode, colorNode, maskNode: null };
-
-		}
-
-		const transition = varying( lodTransition, 'vMeshletLodTransition' );
-		const maskNode = createDitherMask( transition, transition.bitAnd( COARSE_BIT ).notEqual( 0 ) );
+		const maskNode = transition !== null ? lodDither() : null;
 
 		return { context, positionNode, colorNode, maskNode };
 
@@ -3447,7 +3872,10 @@ class MeshletBatch {
 
 			// the depth is drawn first with the same vertex nodes, so the material only shades the visible surface
 
+			// the faces of the material: the material, which doesn't write the depth, draws only the faces drawn here
+
 			const depthMaterial = material.alphaTest > 0 ? createAlphaDepthMaterial( material ) : new NodeMaterial();
+			linkMaterialProperty( depthMaterial, material, 'side' );
 			depthMaterial.colorWrite = false;
 			depthMaterial.fog = false;
 			depthMaterial.positionNode = pulled.positionNode;
@@ -3478,12 +3906,13 @@ class MeshletBatch {
 	 * @param {boolean} [upload=true] - Whether the transforms of the objects can have changed and must be compared.
 	 * @param {?Array<?Object>} [levels=null] - The distance ranges of the objects which are levels of LOD objects.
 	 * @param {?Array<number>} [geometries=null] - The indices of the geometries of the objects in the culling.
+	 * @param {?Array<number>} [slotCounts=null] - The slots of each object, at least its instances, see keepSlots().
 	 */
-	update( objects, pipeline, upload = true, levels = null, geometries = null ) {
+	update( objects, pipeline, upload = true, levels = null, geometries = null, slotCounts = null ) {
 
 		const culling = this.culling;
 
-		if ( geometries !== null ) this.writeGeometries( objects, geometries );
+		if ( geometries !== null ) this.writeGeometries( objects, geometries, slotCounts );
 
 		let count = objects.length;
 
@@ -3491,7 +3920,7 @@ class MeshletBatch {
 
 			count = 0;
 
-			for ( let i = 0, l = objects.length; i < l; i ++ ) count += objects[ i ].count;
+			for ( let i = 0, l = objects.length; i < l; i ++ ) count += slotCounts !== null ? slotCounts[ i ] : objects[ i ].count;
 
 		}
 
@@ -3500,9 +3929,35 @@ class MeshletBatch {
 			// the world matrices, the bounds and the previous matrices of the instances are computed on the GPU while
 			// the instances change, and once more to update the previous matrices, see getComputeNodesBefore()
 
-			const ranges = upload === true ? this.write( objects, levels ) : EMPTY_HISTORY;
+			const store = this.store;
+			const frame = pipeline.renderer.info.frame;
 
-			if ( ranges.transform.length > 0 || ranges.object.length > 0 || count !== this.count ) this.transformFrames = this.history === true ? 2 : 1;
+			// the writes of the shared instance data before this frame, see write()
+
+			if ( store !== null && store.frame !== frame ) {
+
+				store.frame = frame;
+				store.frameWrites = store.writes;
+
+			}
+
+			const ranges = upload === true ? this.write( objects, levels, slotCounts ) : EMPTY_HISTORY;
+
+			let moved = ranges.transform.length > 0 || ranges.object.length > 0;
+
+			// the shared instance data is written by the first batch which compares it, the other batches find the same
+			// values: they transform the matrices of a new version
+
+			if ( store !== null ) {
+
+				if ( moved === true ) store.version ++;
+				else moved = store.version !== this.storeVersion;
+
+				this.storeVersion = store.version;
+
+			}
+
+			if ( moved === true || count !== this.count ) this.transformFrames = this.history === true ? 2 : 1;
 
 		} else if ( this.source === null ) {
 
@@ -3511,11 +3966,13 @@ class MeshletBatch {
 
 			for ( const [ start, end ] of this.historyRanges.transform ) this.copyHistory( start, end );
 
-			this.historyRanges = upload === true ? this.write( objects, levels ) : EMPTY_HISTORY;
+			this.historyRanges = upload === true ? this.write( objects, levels, slotCounts ) : EMPTY_HISTORY;
 
-			// added objects didn't move
+			// added objects didn't move, like the objects which took the slots of removed objects
 
 			this.copyHistory( this.count, count );
+
+			for ( const [ start, end ] of this.historyRanges.revived ) this.copyHistory( start, end );
 
 		}
 
@@ -3545,8 +4002,9 @@ class MeshletBatch {
 	 *
 	 * @param {Array<Object3D>} objects - The objects of the batch.
 	 * @param {Array<number>} geometries - The indices of the geometries of the objects in the culling.
+	 * @param {?Array<number>} [slotCounts=null] - The slots of each object, see keepSlots().
 	 */
-	writeGeometries( objects, geometries ) {
+	writeGeometries( objects, geometries, slotCounts = null ) {
 
 		const culling = this.culling;
 		const recordArray = culling.recordArray;
@@ -3560,7 +4018,7 @@ class MeshletBatch {
 
 		for ( let o = 0; o < objects.length; o ++ ) {
 
-			const count = this.gpuTransform === true ? objects[ o ].count : 1;
+			const count = slotCounts !== null ? slotCounts[ o ] : ( this.gpuTransform === true ? objects[ o ].count : 1 );
 			const value = ( this.index | ( geometries[ o ] << GEOMETRY_SHIFT ) ) >>> 0;
 
 			let state = states[ o ];
@@ -3607,10 +4065,12 @@ class MeshletBatch {
 	 *
 	 * @param {Array<Object3D>} objects - The objects of the batch.
 	 * @param {?Array<?Object>} levels - The distance ranges of the objects which are levels of LOD objects.
-	 * @return {{transform: Array<Array<number>>, object: Array<Array<number>>}} The ranges of the slots whose matrices were written:
-	 * the world matrices of the objects or the matrices of the instances, and the world matrices of instanced meshes.
+	 * @param {?Array<number>} [slotCounts=null] - The slots of each object, see keepSlots().
+	 * @return {{transform: Array<Array<number>>, object: Array<Array<number>>, revived: Array<Array<number>>}} The ranges of the slots whose matrices were written:
+	 * the world matrices of the objects or the matrices of the instances, the world matrices of instanced meshes, and the slots
+	 * of removed objects taken by objects, which have no previous matrices.
 	 */
-	write( objects, levels ) {
+	write( objects, levels, slotCounts = null ) {
 
 		const culling = this.culling;
 		const offset = this.dataOffset;
@@ -3620,23 +4080,106 @@ class MeshletBatch {
 		const object = new SlotRanges();
 		const data = new SlotRanges();
 		const level = new SlotRanges();
+		const revived = new SlotRanges();
+
+		// the index of the level of the slots of removed objects, see keepSlots()
+
+		const deadRange = culling.getRange( DEAD_LEVEL );
+		const deadPosition = DEAD_LEVEL.position;
 
 		if ( this.gpuTransform === true ) {
 
-			const { objectWorldArray, instanceLocalArray, instanceDataArray, instanceDataStride: stride, objectStates } = this;
+			const { objectWorldArray, instanceLocalArray, instanceDataArray, instanceDataStride: stride, objectStates, lastAttributes } = this;
 			const instancedAttributes = this.clusters.instancedAttributes;
 
 			// the state of an object is only valid while the object keeps its slots
 
 			objectStates.length = Math.min( objectStates.length, objects.length );
 
+			// the objects of a shared slot layout which changed since its last version are found by the first batch writing
+			// the version. the batches of the other render lists, written with the last version and the same range table,
+			// only visit them: the other objects are unchanged in all render lists
+
+			const store = this.store;
+			const layoutVersion = store !== null ? store.layout.version : - 1;
+			const sameTable = this.rangeTable === culling.rangeIndices;
+
+			// the states of the objects describe the shared instance data only if the batch saw the writes of the frames before
+			// this one: a batch which missed frames in which other batches wrote it, like a shadow map rendered on demand, compares
+			// the arrays. the writes of this frame come from the same objects, the batch finds them changed too
+
+			const trusted = store === null || this.storeWrites >= store.frameWrites;
+
+			let visits = null;
+			let scanned = null;
+
+			if ( store !== null && store.scanVersion === layoutVersion ) {
+
+				if ( sameTable === true && store.scanFrom !== - 1 && store.scanFrom === this.layoutVersion ) visits = store.scanned;
+
+			} else if ( store !== null ) {
+
+				store.scanVersion = layoutVersion;
+				store.scanFrom = sameTable === true ? this.layoutVersion : - 1;
+
+				scanned = store.scanned;
+				scanned.length = 0;
+
+			}
+
+			this.layoutVersion = layoutVersion;
+			this.rangeTable = culling.rangeIndices;
+
+			const visitCount = visits !== null ? visits.length / 2 : objects.length;
+
+			// the batches visiting the objects found by the first batch writing the version find the shared instance data of
+			// these objects written, they only write their own levels
+
+			const writeShared = visits === null;
+
 			let slot = 0;
 
-			for ( let o = 0; o < objects.length; o ++ ) {
+			for ( let v = 0; v < visitCount; v ++ ) {
+
+				const o = visits !== null ? visits[ v * 2 ] : v;
+
+				if ( visits !== null ) slot = visits[ v * 2 + 1 ];
 
 				const mesh = objects[ o ];
 				const range = levels !== null ? levels[ o ] : null;
 				const instanceCount = mesh.count;
+				const span = slotCounts !== null ? slotCounts[ o ] : instanceCount;
+
+				let state = objectStates[ o ];
+
+				if ( state === undefined ) state = objectStates[ o ] = { object: null, slot: - 1, count: 0, version: - 1, versions: [], level: null, matrix: new Float64Array( 16 ), instanceMatrix: null, instanceColor: null, attributes: [], nearGrouped: false, farMatrix: null, farGroup: 0, farWorld: new Float64Array( 16 ) };
+
+				// the slots of a removed object select no level until an object takes them
+
+				if ( range === DEAD_LEVEL ) {
+
+					if ( state.level !== DEAD_LEVEL || state.slot !== slot || state.count !== span ) {
+
+						if ( scanned !== null ) scanned.push( o, slot );
+
+						for ( let i = slot; i < slot + span; i ++ ) {
+
+							if ( writeLevel( levelArray, offset + i, deadRange, deadPosition, deadPosition ) === true ) level.mark( i );
+
+						}
+
+						state.slot = slot;
+						state.count = span;
+						state.level = DEAD_LEVEL;
+
+					}
+
+					slot += span;
+
+					continue;
+
+				}
+
 				const matrixWorld = mesh.matrixWorld;
 				const attributes = instancedAttributes.map( ( { name } ) => mesh.geometry.attributes[ name ] );
 
@@ -3655,23 +4198,69 @@ class MeshletBatch {
 
 				if ( instanceColor !== null ) version += instanceColor.version;
 
-				let state = objectStates[ o ];
+				// the instances of a grouped level measure its near distance at their own positions and its far distance at
+				// the instance of their group in the next level, see getLevelGroup()
 
-				if ( state === undefined ) state = objectStates[ o ] = { object: null, slot: - 1, count: 0, version: - 1, level: null, matrix: new Float64Array( 16 ), instanceMatrix: null, instanceColor: null, attributes: [] };
+				const grouped = range !== null && range.object === mesh;
+				const nearGrouped = grouped === true && range.nearGrouped === true;
+				const farMesh = grouped === true ? range.farMesh : null;
+				const farGroup = farMesh !== null ? range.farGroup : 0;
+				const farMatrix = farMesh !== null ? farMesh.instanceMatrix : null;
+
+				if ( farMatrix !== null ) version += farMatrix.version;
 
 				// Attribute versions belong to their buffers: replacing a buffer can leave the summed version unchanged.
 
-				const sameWorld = state.object === mesh && state.slot === slot && equalsElements( state.matrix, matrixWorld.elements );
+				const sameWorld = trusted === true && state.object === mesh && state.slot === slot && equalsElements( state.matrix, matrixWorld.elements );
 				const sameAttributes = state.instanceMatrix === instanceMatrix && state.instanceColor === instanceColor &&
 					state.attributes.length === attributes.length && state.attributes.every( ( attribute, i ) => attribute === attributes[ i ] );
+				const sameGroups = state.nearGrouped === nearGrouped && state.farMatrix === farMatrix && state.farGroup === farGroup &&
+					( farMesh === null || equalsElements( state.farWorld, farMesh.matrixWorld.elements ) );
 
-				if ( sameWorld === true && sameAttributes === true && state.count === instanceCount && state.version === version && range === null && state.level === null ) {
+				// the instances share the distance range of the object, its index and the position of the LOD object are written
+				// with the same values in all their slots. the positions of grouped distances are written per instance
 
-					slot += instanceCount;
+				const levelPosition = range !== null ? range.position : null;
+				const rangeIndex = range !== null ? culling.getRange( range ) : 0;
+				const unchanged = sameWorld === true && sameAttributes === true && sameGroups === true && state.count === instanceCount && state.level === range &&
+					equalsLevel( levelArray, offset + slot, rangeIndex, nearGrouped === true ? null : levelPosition, farMesh !== null ? null : levelPosition ) === true;
+
+				if ( unchanged === true && state.version === version ) {
+
+					slot += span;
 
 					continue;
 
 				}
+
+				if ( scanned !== null ) scanned.push( o, slot );
+
+				// only the instanced attributes changed: the instances in their update ranges are written, the others keep their
+				// slots. The ranges are taken from the attributes, see logChanges(). A change of the instances of the next
+				// level rewrites the distance range of their groups
+
+				const tracked = instanceMatrix !== null ? [ instanceMatrix, ...attributes ] : [ ...attributes ];
+
+				if ( instanceColor !== null ) tracked.push( instanceColor );
+
+				const groups = tracked.map( () => 1 );
+
+				if ( farMatrix !== null ) {
+
+					tracked.push( farMatrix );
+					groups.push( farGroup );
+
+				}
+
+				const spans = ( unchanged === true ? getChangedInstances( tracked, state.versions, groups ) : null ) || [[ 0, instanceCount ]];
+
+				for ( const attribute of tracked ) {
+
+					if ( attribute.isInterleavedBufferAttribute !== true ) logChanges( attribute );
+
+				}
+
+				state.versions = tracked.map( ( attribute ) => attribute.version );
 
 				// the slots of the instances written with this transform in the last upload keep it
 
@@ -3690,128 +4279,202 @@ class MeshletBatch {
 				state.instanceMatrix = instanceMatrix;
 				state.instanceColor = instanceColor;
 				state.attributes = attributes;
+				state.nearGrouped = nearGrouped;
+				state.farMatrix = farMatrix;
+				state.farGroup = farGroup;
 
-				for ( let i = 0; i < instanceCount; i ++, slot ++ ) {
+				if ( farMesh !== null ) state.farWorld.set( farMesh.matrixWorld.elements );
 
+				const farArray = farMatrix !== null ? farMatrix.array : null;
+				const first = slot;
+
+				// the values shared by the instances: the colors read from their array like the attributes, the bounding sphere
+
+				const colorArray = instanceColor !== null && instanceColor.isInterleavedBufferAttribute !== true && instanceColor.normalized !== true && instanceColor.array instanceof Float32Array ? instanceColor.array : null;
+				const sphere = this.deformed === true ? _sphere : null;
+
+				if ( sphere !== null ) {
+
+					const bounds = getBoundingSphere( mesh.geometry );
+
+					sphere[ 0 ] = bounds.center.x;
+					sphere[ 1 ] = bounds.center.y;
+					sphere[ 2 ] = bounds.center.z;
+					sphere[ 3 ] = bounds.radius;
+
+				}
+
+				for ( const [ from, to ] of spans ) for ( let i = from; i < Math.min( to, instanceCount ); i ++ ) {
+
+					const slot = first + i;
 					const local = slot * 16;
 					const source = i * 16;
 
-					let same = true;
+					// the instance data shared with the other render lists is compared by the batch finding the objects of a version
 
-					if ( float32 === true ) {
+					if ( writeShared === true ) {
 
-						for ( let j = 0; j < 16; j ++ ) {
+						let same = true;
 
-							if ( instanceLocalArray[ local + j ] !== instanceArray[ source + j ] ) {
+						if ( float32 === true ) {
 
-								same = false;
-								break;
+							for ( let j = 0; j < 16; j ++ ) {
 
-							}
+								if ( instanceLocalArray[ local + j ] !== instanceArray[ source + j ] ) {
 
-						}
+									same = false;
+									break;
 
-					} else {
-
-						same = equalsMatrix( instanceLocalArray, local, instanceArray, source );
-
-					}
-
-					if ( same === false ) {
-
-						for ( let j = 0; j < 16; j ++ ) instanceLocalArray[ local + j ] = instanceArray[ source + j ];
-
-						transform.mark( slot );
-
-					}
-
-					if ( i >= keptWorld && equalsMatrix( objectWorldArray, slot * 16, _objectWorld ) === false ) {
-
-						objectWorldArray.set( _objectWorld, slot * 16 );
-						object.mark( slot );
-
-					}
-
-					// the index of the instance and the instanced attributes of the geometry
-
-					const index = slot * stride * 4;
-
-					let dataChanged = false;
-
-					if ( instanceDataArray[ index ] !== i ) {
-
-						instanceDataArray[ index ] = i;
-						dataChanged = true;
-
-					}
-
-					for ( let a = 0; a < attributes.length; a ++ ) {
-
-						const attribute = attributes[ a ];
-						const itemSize = attribute.itemSize;
-
-						for ( let c = 0; c < itemSize; c ++ ) {
-
-							const value = direct[ a ] === true ? attribute.array[ i * itemSize + c ] : Math.fround( attribute.getComponent( i, c ) );
-							const component = index + ( 1 + a ) * 4 + c;
-
-							if ( instanceDataArray[ component ] !== value ) {
-
-								instanceDataArray[ component ] = value;
-								dataChanged = true;
+								}
 
 							}
 
-						}
+						} else {
 
-					}
-
-					// the color of the instance, multiplied with the color of the material like the regular instancing
-
-					if ( this.instanceColor === true ) {
-
-						const colors = mesh.instanceColor;
-						const component = index + ( 1 + attributes.length ) * 4;
-
-						for ( let c = 0; c < 3; c ++ ) {
-
-							const value = Math.fround( colors.getComponent( i, c ) );
-
-							if ( instanceDataArray[ component + c ] !== value ) {
-
-								instanceDataArray[ component + c ] = value;
-								dataChanged = true;
-
-							}
+							same = equalsMatrix( instanceLocalArray, local, instanceArray, source );
 
 						}
 
-					}
+						if ( same === false ) {
 
-					// the bounding sphere of the geometry, where the position node is evaluated
+							for ( let j = 0; j < 16; j ++ ) instanceLocalArray[ local + j ] = instanceArray[ source + j ];
 
-					if ( this.deformed === true ) {
+							transform.mark( slot );
 
-						const sphere = getBoundingSphere( mesh.geometry );
-						const component = index + ( stride - 1 ) * 4;
+						}
 
-						if ( instanceDataArray[ component ] !== Math.fround( sphere.center.x ) || instanceDataArray[ component + 1 ] !== Math.fround( sphere.center.y ) ||
-							instanceDataArray[ component + 2 ] !== Math.fround( sphere.center.z ) || instanceDataArray[ component + 3 ] !== Math.fround( sphere.radius ) ) {
+						if ( i >= keptWorld && equalsMatrix( objectWorldArray, slot * 16, _objectWorld ) === false ) {
 
-							instanceDataArray.set( [ sphere.center.x, sphere.center.y, sphere.center.z, sphere.radius ], component );
+							objectWorldArray.set( _objectWorld, slot * 16 );
+							object.mark( slot );
+
+						}
+
+						// the index of the instance and the instanced attributes of the geometry
+
+						const index = slot * stride * 4;
+
+						let dataChanged = false;
+
+						if ( instanceDataArray[ index ] !== i ) {
+
+							instanceDataArray[ index ] = i;
 							dataChanged = true;
 
 						}
 
+						for ( let a = 0; a < attributes.length; a ++ ) {
+
+							const attribute = attributes[ a ];
+							const itemSize = attribute.itemSize;
+
+							for ( let c = 0; c < itemSize; c ++ ) {
+
+								const value = direct[ a ] === true ? attribute.array[ i * itemSize + c ] : Math.fround( attribute.getComponent( i, c ) );
+								const component = index + ( 1 + a ) * 4 + c;
+
+								if ( instanceDataArray[ component ] !== value ) {
+
+									instanceDataArray[ component ] = value;
+									dataChanged = true;
+
+								}
+
+							}
+
+						}
+
+						// the color of the instance, multiplied with the color of the material like the regular instancing
+
+						if ( instanceColor !== null ) {
+
+							const component = index + ( 1 + attributes.length ) * 4;
+
+							for ( let c = 0; c < 3; c ++ ) {
+
+								const value = colorArray !== null ? colorArray[ i * 3 + c ] : Math.fround( instanceColor.getComponent( i, c ) );
+
+								if ( instanceDataArray[ component + c ] !== value ) {
+
+									instanceDataArray[ component + c ] = value;
+									dataChanged = true;
+
+								}
+
+							}
+
+						}
+
+						// the bounding sphere of the geometry, where the position node is evaluated
+
+						if ( sphere !== null ) {
+
+							const component = index + ( stride - 1 ) * 4;
+
+							for ( let c = 0; c < 4; c ++ ) {
+
+								if ( instanceDataArray[ component + c ] !== sphere[ c ] ) {
+
+									instanceDataArray[ component + c ] = sphere[ c ];
+									dataChanged = true;
+
+								}
+
+							}
+
+						}
+
+						if ( dataChanged === true ) data.mark( slot );
+
 					}
 
-					if ( dataChanged === true ) data.mark( slot );
+					// the distance range of the object, shared by its instances, measured per instance for grouped levels
 
-					// the distance range of the object, shared by its instances
+					let nearPosition = levelPosition;
+					let farPosition = levelPosition;
 
-					if ( writeLevel( levelArray, offset + slot, range ) === true ) level.mark( slot );
+					if ( nearGrouped === true ) {
+
+						nearPosition = _levelNear.set( instanceArray[ source + 12 ], instanceArray[ source + 13 ], instanceArray[ source + 14 ] ).applyMatrix4( matrixWorld );
+
+					}
+
+					if ( farArray !== null ) {
+
+						const reference = Math.floor( i / farGroup ) * 16;
+
+						farPosition = _levelFar.set( farArray[ reference + 12 ], farArray[ reference + 13 ], farArray[ reference + 14 ] ).applyMatrix4( farMesh.matrixWorld );
+
+					}
+
+					// the slots taken from removed objects have no previous matrices: their last transform is the current one
+
+					if ( deadRange !== 0 && levelArray[ ( offset + slot ) * 8 + 3 ] === deadRange ) {
+
+						if ( lastAttributes !== null ) {
+
+							lastAttributes.instanceLocal.array.set( instanceLocalArray.subarray( local, local + 16 ), local );
+							lastAttributes.objectWorld.array.set( _objectWorld, local );
+
+						}
+
+						revived.mark( slot );
+
+					}
+
+					if ( writeLevel( levelArray, offset + slot, rangeIndex, nearPosition, farPosition ) === true ) level.mark( slot );
 
 				}
+
+				// the slots beyond the instances, taken from a removed object with more instances
+
+				for ( let i = first + instanceCount; i < first + span; i ++ ) {
+
+					if ( writeLevel( levelArray, offset + i, deadRange, deadPosition, deadPosition ) === true ) level.mark( i );
+
+				}
+
+				slot = first + span;
 
 			}
 
@@ -3831,7 +4494,12 @@ class MeshletBatch {
 
 				}
 
-				if ( writeLevel( levelArray, index, levels !== null ? levels[ o ] : null ) === true ) level.mark( o );
+				const range = levels !== null ? levels[ o ] : null;
+				const levelPosition = range !== null ? range.position : null;
+
+				if ( deadRange !== 0 && range !== DEAD_LEVEL && levelArray[ index * 8 + 3 ] === deadRange ) revived.mark( o );
+
+				if ( writeLevel( levelArray, index, range !== null ? culling.getRange( range ) : 0, levelPosition, levelPosition ) === true ) level.mark( o );
 
 			}
 
@@ -3849,6 +4517,7 @@ class MeshletBatch {
 
 		const transformRanges = transform.finish();
 		const objectRanges = object.finish();
+		const revivedRanges = revived.finish();
 
 		upload( culling.levelAttribute, level.finish(), offset, 8 );
 
@@ -3860,7 +4529,26 @@ class MeshletBatch {
 
 			upload( this.instanceAttribute, transformRanges, 0, 16, layout.local );
 			upload( this.instanceAttribute, objectRanges, 0, 16 );
-			upload( this.instanceAttribute, data.finish(), 0, this.instanceDataStride * 4, layout.data );
+			const dataRanges = data.finish();
+
+			upload( this.instanceAttribute, dataRanges, 0, this.instanceDataStride * 4, layout.data );
+
+			const store = this.store;
+
+			if ( store !== null ) {
+
+				if ( transformRanges.length > 0 || objectRanges.length > 0 || dataRanges.length > 0 ) store.writes ++;
+
+				this.storeWrites = store.writes;
+
+			}
+
+			if ( this.lastAttributes !== null ) {
+
+				upload( this.lastAttributes.objectWorld, revivedRanges, 0, 16 );
+				upload( this.lastAttributes.instanceLocal, revivedRanges, 0, 16 );
+
+			}
 
 		} else {
 
@@ -3869,7 +4557,7 @@ class MeshletBatch {
 
 		}
 
-		return { transform: transformRanges, object: objectRanges };
+		return { transform: transformRanges, object: objectRanges, revived: revivedRanges };
 
 	}
 
@@ -3910,6 +4598,8 @@ class MeshletBatch {
 
 		if ( this.transformNode === null || ( this.transformFrames === 0 && this.deformed === false ) ) return EMPTY_NODES;
 
+		if ( this.transformHistory !== null ) this.transformHistory.value = this.transformFrames > 0 ? 1 : 0;
+
 		if ( this.transformFrames > 0 ) this.transformFrames --;
 
 		this.transformNode.count = Math.max( this.count, 1 );
@@ -3918,6 +4608,25 @@ class MeshletBatch {
 		this.transformedCount = this.count;
 
 		return this.computeNodesBefore;
+
+	}
+
+	/**
+	 * Releases the objects of the last upload, kept to compare them with the next one: the batch of objects which
+	 * aren't drawn doesn't keep them alive. They are written again when they are drawn again.
+	 */
+	releaseObjects() {
+
+		for ( const state of this.objectStates ) {
+
+			state.object = null;
+			state.instanceMatrix = null;
+			state.instanceColor = null;
+			state.attributes.length = 0;
+			state.level = null;
+			state.farMatrix = null;
+
+		}
 
 	}
 
@@ -3932,8 +4641,34 @@ class MeshletBatch {
 		for ( const computeNode of this.computeNodes ) computeNode.dispose();
 		for ( const mesh of this.meshes ) mesh.material.dispose();
 		for ( const mesh of this.prepassMeshes ) mesh.material.dispose();
-		for ( const geometry of this.ownedGeometries ) geometry.dispose();
+
+		// the attributes of the pulled geometries are shared by all batches: removed first, so the renderer doesn't destroy
+		// their buffer, which the draws of other batches may already use in the frame ( batches are disposed in the
+		// projection of nested renders like the shadow maps )
+
+		for ( const geometry of this.ownedGeometries ) {
+
+			for ( const name of Object.keys( geometry.attributes ) ) geometry.deleteAttribute( name );
+
+			geometry.dispose();
+
+		}
+
 		for ( const attribute of this.attributes ) attribute.dispose();
+
+		// the shared instance data is freed with its last batch
+
+		const store = this.store;
+
+		if ( store !== null && -- store.references === 0 ) {
+
+			store.attribute.dispose();
+
+			if ( store.layout.store === store ) store.layout.store = null;
+
+		}
+
+		this.store = null;
 
 	}
 
@@ -3998,12 +4733,13 @@ class MeshletImpostorBatch extends MeshletBatch {
 			[ modelNormalMatrix, mat3( matrixWorld ).inverse().transpose() ],
 			[ modelPosition, worldPosition ],
 			[ modelViewPosition, cameraViewMatrix.mul( vec4( worldPosition, 1.0 ) ).xyz ],
-			[ velocity.previousModelWorldMatrix, matrixWorld ]
+			[ velocity.previousModelWorldMatrix, matrixWorld ],
+			[ lodTransitionState, createTransitionState( varying( item.w, 'vImpostorTransition' ), bool( true ) ) ]
 		], contextNode( { getAttribute } ) );
 
 		// the coverage of the impostor while it crossfades with the mesh
 
-		const maskNode = createDitherMask( varying( item.w, 'vImpostorTransition' ), bool( true ) );
+		const maskNode = lodDither();
 
 		let drawMaterial;
 
@@ -4068,6 +4804,30 @@ class MeshletImpostorBatch extends MeshletBatch {
 
 		this.meshes.push( mesh );
 		this.clusterMesh = mesh;
+
+		// the depth of the cards is drawn first, like the clusters: the material only shades the visible texels of the
+		// overlapping cards
+
+		if ( this.depthPrepass === true && shadow === false && debug === false ) {
+
+			const depthMaterial = material.alphaTest > 0 ? createAlphaDepthMaterial( material ) : new NodeMaterial();
+			depthMaterial.colorWrite = false;
+			depthMaterial.fog = false;
+			depthMaterial.side = DoubleSide;
+			depthMaterial.positionNode = positionNode;
+			depthMaterial.maskNode = drawMaterial.maskNode;
+			depthMaterial.contextNode = contextNode( context, { invariant: true } );
+
+			const depthMesh = new Mesh( mesh.geometry, depthMaterial );
+			depthMesh.frustumCulled = false;
+			depthMesh.renderOrder = - 1;
+
+			drawMaterial.depthWrite = false;
+			drawMaterial.contextNode = contextNode( context, { invariant: true } );
+
+			this.meshes.push( depthMesh );
+
+		}
 
 	}
 
@@ -4305,6 +5065,11 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 		// the meshlets of disposed geometries are removed, they are processed again if the geometry is drawn again
 
 		this._onGeometryDispose = ( event ) => this._disposeGeometry( event.target );
+
+		// the batches of a material are kept until it is disposed, also while its objects are hidden or out of the view
+
+		this._onMaterialDispose = ( event ) => this._disposeMaterial( event.target );
+
 		this._groupClusters = new WeakMap();
 		this._impostors = new WeakMap();
 		this._pendingImpostors = new Set(); // the impostors to bake before they are drawn
@@ -4317,10 +5082,14 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 		this._capture = null;
 		this._lodRange = null;
 		this._lodRanges = new WeakMap();
+		this._staticLayouts = new WeakMap(); // the slots of the entries of static bundle groups shared by the render lists, see _keepSharedSlots()
+		this._dynamicLayouts = new WeakMap(); // the objects of the other entries shared by the render lists of a frame, see _shareDynamicLayout()
 		this._meshletsSupported = false;
 		this._shadowPass = false;
 		this._sceneProjected = false;
-		this._lodView = { position: new Vector3(), scale: 1, perspective: 1, threshold: 1, transition: 0, transitionScreenRadius: 0, minScreenRadius: 0, coarseScreenRadius: 0 };
+		this._lodView = { position: new Vector3(), scale: 1, perspective: 1, threshold: 1, transition: 0, transitionScreenRadius: 0, minScreenRadius: 0, coarseScreenRadius: 0, levelPosition: null, levelZoom: 1 };
+		this._levelView = { position: new Vector3(), zoom: 1 }; // the camera of the last projection which is not a shadow pass
+		this._lodView.levelPosition = this._levelView.position;
 
 		clusterProcessingReady.then( () => {
 
@@ -4625,9 +5394,23 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 	project( object, camera, groupOrder, renderList, clippingContext ) {
 
+		// the objects of a static bundle group whose capture is replayed are not projected, see _projectStaticGroup()
+
+		if ( this._capture !== null && this._capture.replay === true ) return;
+
 		if ( this._sceneProjected === false && object.isScene === true ) {
 
 			this._sceneProjected = true;
+
+			// shadow passes keep the levels of LOD objects selected by the view, as LOD.update() is skipped for them: the
+			// objects receive the shadows of the levels they show
+
+			if ( clippingContext.shadowPass !== true ) {
+
+				this._levelView.position.setFromMatrixPosition( camera.matrixWorld );
+				this._levelView.zoom = camera.zoom;
+
+			}
 
 			// shadow passes draw the shadow casters with the shadow material of the scene and a custom render object function
 
@@ -4701,7 +5484,14 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 	/**
 	 * Projects a LOD object. Instead of selecting a level on the CPU, all levels are projected with the distance
 	 * range of the level: the objects of the GPU-driven pipeline are culled outside of it on the GPU, the other
-	 * objects are culled by the CPU. The distance is measured like {@link LOD#update}, without hysteresis.
+	 * objects are culled by the CPU. The distance is measured like {@link LOD#update}, without hysteresis. With
+	 * `LOD.transition`, both levels are drawn in the hysteresis band before the distance of a level: the GPU-driven
+	 * objects crossfade with the dither mask of their batches, the other objects with `lodTransition` or `lodDither()`.
+	 *
+	 * Two consecutive levels which are instanced meshes whose counts are multiples, `k` instances of the finer level per
+	 * instance of the coarser level, switch per group of instances: instance `g` of the coarser level and the instances
+	 * `g * k` to `g * k + k - 1` of the finer level measure the distance between them at instance `g` of the coarser level,
+	 * see getLevelGroup(). The objects drawn by the regular pipeline switch at the LOD object.
 	 *
 	 * Two consecutive levels which are the same geometry with different materials are drawn as one object: the
 	 * object selects the material of the second level beyond its distance, without a second batch.
@@ -4728,13 +5518,20 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		const previousRange = this._lodRange;
 
+		// the progress of the transitions for the materials of the objects culled by the CPU
+
+		if ( lod.transition === true && this._shadowPass === false ) lod.update( camera );
+
 		for ( let i = 0; i < levels.length; i ++ ) {
 
 			let range = ranges[ i ];
 
 			if ( range === undefined ) {
 
-				range = ranges[ i ] = { position: new Vector3(), near: 0, far: 0, switchDistance: NO_LEVEL_DISTANCE, farMaterial: null };
+				range = ranges[ i ] = {
+					position: new Vector3(), near: 0, far: 0, nearEnd: 0, farStart: 0, switchDistance: NO_LEVEL_DISTANCE, farMaterial: null,
+					object: null, nearGrouped: false, farMesh: null, farGroup: 0, gateNear: 0, gateNearEnd: 0, gateFarStart: 0, gateFar: 0, transition: false
+				};
 
 			}
 
@@ -4743,11 +5540,43 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 			const merged = next !== null && this._canMergeLevels( level, next );
 			const last = merged === true ? i + 1 : i;
 
+			// the distances to consecutive levels which are grouped instanced meshes are measured per group of instances,
+			// see getLevelGroup() and MeshletBatch.write()
+
+			const farGroup = last < levels.length - 1 ? getLevelGroup( levels[ last ].object, levels[ last + 1 ].object ) : 0;
+
+			range.object = level;
+			range.nearGrouped = i > 0 && getLevelGroup( levels[ i - 1 ].object, level ) > 0;
+			range.farMesh = farGroup > 0 ? levels[ last + 1 ].object : null;
+			range.farGroup = farGroup;
 			range.position.setFromMatrixPosition( lod.matrixWorld );
-			range.near = i === 0 ? - NO_LEVEL_DISTANCE : levels[ i ].distance;
+			range.nearEnd = i === 0 ? - NO_LEVEL_DISTANCE : levels[ i ].distance;
+			range.near = i === 0 ? - NO_LEVEL_DISTANCE : range.nearEnd - getTransitionBand( lod, i );
 			range.far = last < levels.length - 1 ? levels[ last + 1 ].distance : NO_LEVEL_DISTANCE;
+			range.farStart = last < levels.length - 1 ? range.far - getTransitionBand( lod, last + 1 ) : NO_LEVEL_DISTANCE;
 			range.switchDistance = merged === true ? levels[ i + 1 ].distance : NO_LEVEL_DISTANCE;
 			range.farMaterial = merged === true ? next.material : null;
+
+			// the nearest boundaries around the level measured at the LOD object, with their bands: beyond them the LOD
+			// object shows another level for all groups, a level with grouped boundaries is hidden there too
+
+			let gate = i;
+
+			while ( gate > 0 && getLevelGroup( levels[ gate - 1 ].object, levels[ gate ].object ) > 0 ) gate --;
+
+			range.gateNearEnd = gate === 0 ? - NO_LEVEL_DISTANCE : levels[ gate ].distance;
+			range.gateNear = gate === 0 ? - NO_LEVEL_DISTANCE : range.gateNearEnd - getTransitionBand( lod, gate );
+
+			gate = last + 1;
+
+			while ( gate < levels.length && getLevelGroup( levels[ gate - 1 ].object, levels[ gate ].object ) > 0 ) gate ++;
+
+			range.gateFar = gate === levels.length ? NO_LEVEL_DISTANCE : levels[ gate ].distance;
+			range.gateFarStart = gate === levels.length ? NO_LEVEL_DISTANCE : range.gateFar - getTransitionBand( lod, gate );
+
+			// the levels crossfading in a band draw the dither queues of their batches
+
+			range.transition = range.near < range.nearEnd || range.farStart < range.far || range.gateNear < range.gateNearEnd || range.gateFarStart < range.gateFar;
 
 			// the visibility set by previous updates of the LOD object is ignored
 
@@ -4800,24 +5629,28 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 	}
 
 	/**
-	 * Returns `true` if the camera is inside of the given distance range of a level of a LOD object.
+	 * Returns `true` if the view is inside of the given distance range of a level of a LOD object. The view is the
+	 * camera, or the camera of the view in shadow passes.
 	 *
 	 * @private
 	 * @param {?Object} range - The distance range, or `null` if the object is not a level.
-	 * @param {Camera} camera - The camera.
 	 * @return {boolean} Whether the level is selected or not.
 	 */
-	_isLevelSelected( range, camera ) {
+	_isLevelSelected( range ) {
 
 		if ( range === null ) return true;
 
-		const levelDistance = _cameraPosition.setFromMatrixPosition( camera.matrixWorld ).distanceTo( range.position ) / camera.zoom;
+		const levelDistance = this._levelView.position.distanceTo( range.position ) / this._levelView.zoom;
 
 		return levelDistance >= range.near && levelDistance < range.far;
 
 	}
 
 	isCulled( object, camera ) {
+
+		// shadow passes draw the shadow casters only, the shadow render object function skips the other objects
+
+		if ( this._shadowPass === true && object.castShadow === false ) return true;
 
 		// objects of the GPU-driven pipeline are culled on the GPU, per object and per cluster. the objects
 		// captured from a static bundle group are culled every frame
@@ -4838,6 +5671,10 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		}
 
+		// a captured group with objects of the regular pipeline is projected by each render list, see _projectStaticGroup()
+
+		if ( this._capture !== null ) this._capture.complete = false;
+
 		return super.isCulled( object, camera );
 
 	}
@@ -4854,6 +5691,8 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 			return;
 
 		}
+
+		if ( this._capture !== null ) this._capture.complete = false;
 
 		// levels of LOD objects drawn by the regular pipeline in a captured group are selected every frame, outside of the render bundle
 
@@ -4903,7 +5742,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		// levels of LOD objects drawn by the regular pipeline are selected by the CPU
 
-		if ( this._isLevelSelected( this._lodRange, this._camera ) === false ) return;
+		if ( this._isLevelSelected( this._lodRange ) === false ) return;
 		if ( Array.isArray( object.material ) && super.isCulled( object, this._camera ) ) return;
 
 		super.pushRenderItem( renderList, object, geometry, material, groupOrder, z, group, clippingContext );
@@ -4941,6 +5780,14 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 		entry.levels.push( this._lodRange );
 		entry.count += count;
 
+		if ( this._lodRange !== null ) {
+
+			entry.hasLevels = true;
+
+			if ( this._lodRange.transition === true ) entry.levelTransition = true;
+
+		}
+
 		return count;
 
 	}
@@ -4970,6 +5817,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 			data = {
 				captureId: 0,
 				pending: false,
+				compact: false,
 				entries: [],
 				lookup: new Map(),
 				items: [],
@@ -4994,7 +5842,9 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 		const renderBundle = renderer._bundles.get( bundleGroup, camera, renderer._currentRenderContext );
 		const bundleNeedsUpdate = renderer._bundleNeedsUpdate( bundleGroup, renderer.backend.get( renderBundle ) );
 
-		if ( capture === true || bundleNeedsUpdate === true ) {
+		const recapture = capture === true || bundleNeedsUpdate === true;
+
+		if ( recapture === true ) {
 
 			// the objects leaving the GPU-driven pipeline are recorded into the render bundle
 
@@ -5008,22 +5858,59 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			for ( const entry of data.entries ) {
 
-				entry.objects.length = 0;
-				entry.objectClusters.length = 0;
-				entry.groups.length = 0;
-				entry.levels.length = 0;
+				// the objects of the last capture keep their slots, see keepSlots()
+
+				entry.previous = entry.objects.length > 0 ? { objects: entry.objects, objectClusters: entry.objectClusters, groups: entry.groups, levels: entry.levels, slotCounts: entry.slotCounts } : null;
+				entry.objects = [];
+				entry.objectClusters = [];
+				entry.groups = [];
+				entry.levels = [];
+				entry.slotCounts = null;
+				entry.hasLevels = false;
+				entry.levelTransition = false;
 				entry.count = 0;
 				entry.version = data.captureId;
 
 			}
 
-			this._capture = { data, clippingContext };
+			// a shadow pass takes the capture of the view of this version if it holds all objects of the group, which all cast
+			// shadows: the objects aren't projected again, the render bundle is recorded empty
+
+			const shared = this._staticLayouts.get( bundleGroup );
+			const replay = this._shadowPass === true && shared !== undefined && shared.source !== null && shared.sourceVersion === bundleGroup.version &&
+				shared.sourceLayers === camera.layers.mask && clippingContext.unionPlanes.length === 0 && clippingContext.intersectionPlanes.length === 0;
+
+			this._capture = { data, clippingContext, complete: true, replay };
 
 		}
+
+		const captured = this._capture;
 
 		super.project( bundleGroup, camera, groupOrder, renderList, clippingContext );
 
 		this._capture = null;
+
+		if ( recapture === true ) {
+
+			if ( captured.replay === true ) this._replayCapture( this._staticLayouts.get( bundleGroup ).source, data, clippingContext );
+
+			data.instanceCount += this._keepSharedSlots( bundleGroup, data );
+
+			// the capture of the view can be taken by the shadow passes of this version, see _replayCapture()
+
+			if ( this._shadowPass === false ) {
+
+				const shared = this._staticLayouts.get( bundleGroup );
+
+				shared.source = captured.complete === true && isCompleteCapture( data ) === true ? data : null;
+				shared.sourceVersion = bundleGroup.version;
+				shared.sourceLayers = camera.layers.mask;
+
+			}
+
+			data.compact = false;
+
+		}
 
 		// the impostors of the captured objects are baked again when they need an update
 
@@ -5031,7 +5918,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		for ( const item of data.items ) {
 
-			if ( this._isLevelSelected( item.range, camera ) === true ) this._pushCapturedItem( renderList, camera, item );
+			if ( this._isLevelSelected( item.range ) === true ) this._pushCapturedItem( renderList, camera, item );
 
 		}
 
@@ -5047,6 +5934,216 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 			// the GPU-driven pipeline of the render list is full
 
 			for ( const entry of data.entries ) this._pushEntryItems( renderList, entry );
+
+		}
+
+	}
+
+	/**
+	 * Gives the entries of a static bundle group captured again their slots. The render lists drawing the group, like
+	 * the view and the cascades of a shadow, capture the same objects: the first capture of a version of the group
+	 * keeps the slots of the last shared layout, see keepSlots(), the other captures take the same slots, so their
+	 * batches can share the data of the objects. An entry whose capture differs, like the objects not casting shadows
+	 * or a capture waiting for geometries, keeps the slots of its own last capture.
+	 *
+	 * @private
+	 * @param {BundleGroup} bundleGroup - The bundle group.
+	 * @param {Object} data - The data of the static bundle group in the render list.
+	 * @return {number} The slots added to the slots of the captured objects.
+	 */
+	_keepSharedSlots( bundleGroup, data ) {
+
+		let shared = this._staticLayouts.get( bundleGroup );
+
+		if ( shared === undefined ) {
+
+			shared = { captureId: 0, lookup: new Map(), entries: [], compact: false, source: null, sourceVersion: - 1, sourceLayers: 0 };
+			this._staticLayouts.set( bundleGroup, shared );
+
+		}
+
+		const version = bundleGroup.version;
+		const compact = shared.compact === true || data.compact === true;
+
+		let added = 0;
+
+		for ( const entry of data.entries ) {
+
+			entry.layout = null;
+
+			if ( data.pending === true || entry.objects.length === 0 ) {
+
+				added += keepSlots( entry, data.compact );
+
+				continue;
+
+			}
+
+			const layout = this._getStaticEntry( shared, entry.clusters, entry.material, entry.receiveShadow, entry.instanced, entry.instanceColor, entry.farMaterial, entry.impostor );
+
+			// a capture compacted after a geometry was disposed takes the slots again once per version, if it is the
+			// capture of the layout: another capture would give the slots of the other render lists another meaning
+
+			if ( layout.captureVersion !== version || ( compact === true && layout.compactVersion !== version && isSameCapture( layout.capture, entry ) === true ) ) {
+
+				// the first capture of this version: the shared slots of the last version are kept
+
+				layout.previous = layout.objects.length > 0 ? { objects: layout.objects, objectClusters: layout.objectClusters, groups: layout.groups, levels: layout.levels, slotCounts: layout.slotCounts } : null;
+				layout.capture = { objects: entry.objects, objectClusters: entry.objectClusters, groups: entry.groups, levels: entry.levels, count: entry.count };
+				layout.objects = entry.objects;
+				layout.objectClusters = entry.objectClusters;
+				layout.groups = entry.groups;
+				layout.levels = entry.levels;
+				layout.slotCounts = null;
+				layout.hasLevels = entry.hasLevels;
+				layout.count = entry.count;
+				layout.batch = entry.batch;
+
+				keepSlots( layout, compact );
+
+				layout.batch = null;
+				layout.captureVersion = version;
+				layout.version ++;
+
+				if ( compact === true ) layout.compactVersion = version;
+
+			} else if ( isSameCapture( layout.capture, entry ) === false ) {
+
+				added += keepSlots( entry, data.compact );
+
+				continue;
+
+			}
+
+			entry.previous = null;
+			entry.layout = layout;
+
+			added += layout.count - entry.count;
+
+			entry.objects = layout.objects;
+			entry.objectClusters = layout.objectClusters;
+			entry.groups = layout.groups;
+			entry.levels = layout.levels;
+			entry.slotCounts = layout.slotCounts;
+			entry.hasLevels = layout.hasLevels;
+			entry.count = layout.count;
+
+		}
+
+		shared.compact = false;
+
+		return added;
+
+	}
+
+	/**
+	 * Captures the objects of a static bundle group in a shadow pass from the capture of the view, without projecting
+	 * them: the capture of the view holds all objects of the group, which all cast shadows, see isCompleteCapture().
+	 * The entries are filled like the projection of the objects fills them, their slots are taken by _keepSharedSlots().
+	 *
+	 * @private
+	 * @param {Object} source - The data of the static bundle group in the render list of the view.
+	 * @param {Object} data - The data of the static bundle group in the render list of the shadow pass.
+	 * @param {ClippingContext} clippingContext - The clipping context.
+	 */
+	_replayCapture( source, data, clippingContext ) {
+
+		for ( const sourceEntry of source.entries ) {
+
+			const layout = sourceEntry.layout;
+
+			if ( layout === null ) continue;
+
+			const capture = layout.capture;
+			const entry = this._getStaticEntry( data, sourceEntry.clusters, sourceEntry.material, sourceEntry.receiveShadow, sourceEntry.instanced, sourceEntry.instanceColor, sourceEntry.farMaterial, sourceEntry.impostor );
+
+			// the depth of the first object in the view of the shadow, like the projection of the objects
+
+			const object = capture.objects[ 0 ];
+
+			if ( this.renderer.sortObjects === true ) {
+
+				if ( object.geometry.boundingSphere === null ) object.geometry.computeBoundingSphere();
+
+				_vector4.copy( object.geometry.boundingSphere.center ).applyMatrix4( object.matrixWorld ).applyMatrix4( this._projScreenMatrix );
+
+			}
+
+			entry.objects = capture.objects;
+			entry.objectClusters = capture.objectClusters;
+			entry.groups = capture.groups;
+			entry.levels = capture.levels;
+			entry.hasLevels = layout.hasLevels;
+			entry.levelTransition = sourceEntry.levelTransition;
+			entry.count = capture.count;
+			entry.groupOrder = sourceEntry.groupOrder;
+			entry.z = _vector4.z;
+			entry.clippingContext = clippingContext;
+
+			data.instanceCount += capture.count;
+
+		}
+
+		for ( const object of source.impostorObjects ) data.impostorObjects.add( object );
+
+	}
+
+	/**
+	 * Matches the objects of an entry which is not in a static bundle group with the same entry of the other render lists
+	 * of the frame, like the view and the cascades of a shadow. The first render list of a frame sets the objects, the
+	 * others share the instance data of the batch if they draw the same objects in the same order, see `_getInstanceStore()`.
+	 *
+	 * @private
+	 * @param {Object} entry - The entry.
+	 */
+	_shareDynamicLayout( entry ) {
+
+		let byClusters = this._dynamicLayouts.get( entry.material );
+
+		if ( byClusters === undefined ) {
+
+			byClusters = new Map();
+			this._dynamicLayouts.set( entry.material, byClusters );
+
+		}
+
+		let byKey = byClusters.get( entry.batchKey );
+
+		if ( byKey === undefined ) {
+
+			byKey = new Map();
+			byClusters.set( entry.batchKey, byKey );
+
+		}
+
+		let layout = byKey.get( entry.key );
+
+		if ( layout === undefined ) {
+
+			layout = { objects: [], objectClusters: [], groups: [], levels: [], version: 0, frame: - 1, store: null };
+			byKey.set( entry.key, layout );
+
+		}
+
+		const frame = this.renderer.info.frame;
+
+		if ( layout.frame !== frame ) {
+
+			// the lists are copied, the entry fills its own lists again in the next projection
+
+			copyList( layout.objects, entry.objects );
+			copyList( layout.objectClusters, entry.objectClusters );
+			copyList( layout.groups, entry.groups );
+			copyList( layout.levels, entry.levels );
+
+			layout.frame = frame;
+			layout.version ++;
+
+			entry.layout = layout;
+
+		} else {
+
+			entry.layout = isSameCapture( layout, entry ) === true ? layout : null;
 
 		}
 
@@ -5170,7 +6267,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			const object = entry.objects[ i ];
 
-			if ( this._isLevelSelected( entry.levels[ i ], camera ) === false ) continue;
+			if ( this._isLevelSelected( entry.levels[ i ] ) === false ) continue;
 
 			this._pushCapturedItem( renderList, camera, { object, geometry: object.geometry, material: entry.material, groupOrder: entry.groupOrder, group: entry.groups[ i ], clippingContext: entry.clippingContext } );
 
@@ -5237,15 +6334,27 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 				objectClusters: [],
 				groups: [],
 				levels: [],
+				slotCounts: null,
+				previous: null,
+				layout: null,
+				capture: null,
+				captureVersion: - 1,
+				compactVersion: - 1,
+				store: null,
+				hasLevels: false,
+				levelTransition: false,
+				rangeTable: null,
 				count: 0,
 				groupOrder: 0,
 				z: 0,
 				clippingContext: null,
 				source: null,
-				queueBudget: Infinity, // all clusters until measured, so a single render like a shadow map isn't incomplete
+				queueBudget: UNMEASURED_QUEUE_BUDGET,
 				queueMeasured: false,
 				maxChunks: 0,
 				maxPairChunks: 0,
+				chunksClusters: null,
+				chunksTransitions: false,
 				geometryIndices: null,
 				batch: null,
 				version: data.captureId
@@ -5253,6 +6362,8 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			byShadow.set( key, entry );
 			data.entries.push( entry );
+
+			if ( material.hasEventListener( 'dispose', this._onMaterialDispose ) === false ) material.addEventListener( 'dispose', this._onMaterialDispose );
 
 		}
 
@@ -5395,12 +6506,63 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 			instanceColor: entry.instanceColor,
 			farMaterial: entry.farMaterial,
 			source: entry.source !== null ? entry.source.batch : null,
+			store: this._getInstanceStore( entry, capacity ),
 			queueBudget: entry.queueBudget,
 			maxChunks: entry.maxChunks,
 			maxPairChunks: entry.maxPairChunks,
 			pool: this._geometryPool,
 			view
 		} );
+
+	}
+
+	/**
+	 * Returns `true` if the batch of the given entry stores the instance data of its objects in the shared instance data of
+	 * its slot layout, see _getInstanceStore(): the instanced meshes and the deformed objects drawn in the same slots by
+	 * several render lists, see `_keepSharedSlots()` and `_shareDynamicLayout()`.
+	 *
+	 * @private
+	 * @param {Object} entry - The entry.
+	 * @return {boolean} Whether the batch uses the shared instance data.
+	 */
+	_usesInstanceStore( entry ) {
+
+		const layout = entry.layout;
+
+		return layout !== undefined && layout !== null && entry.source === null &&
+			( entry.instanced === true || ( isDeformedMaterial( entry.material ) === true && entry.clusters.isImpostor !== true ) );
+
+	}
+
+	/**
+	 * Returns the instance data shared by the batches of the render lists drawing the slots of a shared layout, like the
+	 * view and the cascades of a shadow: the matrices and the data of the instances are written and uploaded once. The
+	 * data is replaced when a batch needs a larger capacity, the batches of the other render lists are created again
+	 * with it, see `_drawBatches()`.
+	 *
+	 * @private
+	 * @param {Object} entry - The entry.
+	 * @param {number} capacity - The capacity of the batch.
+	 * @return {?Object} The shared instance data, or `null` if the batch stores its own.
+	 */
+	_getInstanceStore( entry, capacity ) {
+
+		if ( this._usesInstanceStore( entry ) === false ) return null;
+
+		const layout = entry.layout;
+
+		// the stride of the instance data changes with the deformation of the material, see MeshletBatch
+
+		const deformed = isDeformedMaterial( entry.material ) === true && entry.clusters.isImpostor !== true;
+		const stride = 1 + entry.clusters.instancedAttributes.length + ( entry.instanceColor === true ? 1 : 0 ) + ( deformed === true ? 1 : 0 );
+
+		if ( layout.store === null || layout.store.capacity !== capacity || ( layout.store.attribute !== null && layout.store.stride !== stride ) ) {
+
+			layout.store = { layout, capacity, stride: 0, attribute: null, references: 0, version: 0, writes: 0, frame: - 1, frameWrites: 0, scanVersion: - 1, scanFrom: - 1, scanned: [] };
+
+		}
+
+		return layout.store;
 
 	}
 
@@ -5430,6 +6592,20 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 	_supportsSplitOcclusion() {
 
 		return this.renderer.hasFeature( 'indirect-first-instance' );
+
+	}
+
+	/**
+	 * Returns `true` if the batches of the given view read the view projections of the world matrices, so the culling stores
+	 * them. The batches of the base pipeline don't read them.
+	 *
+	 * @private
+	 * @param {?Object} view - The view of the render list.
+	 * @return {boolean} Whether the culling stores the view projections of the world matrices.
+	 */
+	_usesMvp( /*view*/ ) {
+
+		return false;
 
 	}
 
@@ -5479,6 +6655,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 		lodView.minScreenRadius = this.minScreenRadius;
 		lodView.coarseScreenRadius = this.coarseScreenRadius;
 		lodView.transitionScreenRadius = this.transitionScreenRadius;
+		lodView.levelZoom = this._levelView.zoom;
 
 		const view = this.updateView( record, width, height );
 		const occlusion = view !== null ? view.occlusion : null;
@@ -5503,21 +6680,18 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			if ( entry.projectionId !== this._gpuProjectionId ) {
 
-				if ( ++ entry.unusedProjections >= MAX_UNUSED_PROJECTIONS ) {
+				// the entries of objects which are hidden or out of the view keep their batch until the material is disposed, so
+				// they are drawn again without building it. Their objects are released
 
-					if ( entry.batch !== null ) entry.batch.dispose();
+				if ( entry.objects.length > 0 ) {
 
-					record.entries.splice( i, 1 );
+					entry.objects.length = 0;
+					entry.objectClusters.length = 0;
+					entry.groups.length = 0;
+					entry.levels.length = 0;
+					entry.count = 0;
 
-					// the maps of the lookup are removed with their last entry, so disposed materials can be collected
-
-					const byKey = record.lookup.get( entry.material );
-					const byShadow = byKey.get( entry.batchKey );
-
-					byShadow.delete( entry.key );
-
-					if ( byShadow.size === 0 ) byKey.delete( entry.batchKey );
-					if ( byKey.size === 0 ) record.lookup.delete( entry.material );
+					if ( entry.batch !== null ) entry.batch.releaseObjects();
 
 				}
 
@@ -5630,6 +6804,12 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		if ( active.length === 0 ) return;
 
+		for ( const entry of active ) {
+
+			if ( entry.version === undefined ) this._shareDynamicLayout( entry );
+
+		}
+
 		// the batches: created again if the objects exceed the capacity, the material, the debug mode or the batch sharing the
 		// objects changed. a batch which doesn't fit into the buffers of the culling creates the culling again, sized for all
 		// batches. batches sharing the objects of another batch are created after it, with its capacity
@@ -5644,11 +6824,22 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 			return batch === null || batch.added === false || batch.culling !== record.culling || entry.count > batch.capacity || batch.depthPrepass !== this._usesDepthPrepass() ||
 				batch.materialVersion !== entry.material.version || ( batch.farMaterial !== null && batch.farMaterialVersion !== batch.farMaterial.version ) || batch.debug !== this.debug ||
 				( batch.clusterMesh !== null && batch.ditherQueue !== usesDither( entry ) ) ||
-				batch.source !== getSource( entry ) || ( entry.source !== null && batch.capacity !== entry.source.batch.capacity );
+				batch.source !== getSource( entry ) || ( entry.source !== null && batch.capacity !== entry.source.batch.capacity ) ||
+				( this._usesInstanceStore( entry ) === true ? batch.store === null || batch.store !== entry.layout.store : batch.store !== null );
 
 		};
 
-		const getCapacity = ( entry ) => Math.min( Math.max( entry.batch !== null ? entry.batch.capacity : 64, Math.ceil( entry.count * BATCH_GROWTH / 64 ) * 64 ), this.maxInstances );
+		// the batches sharing instance data have its capacity
+
+		const getCapacity = ( entry ) => {
+
+			const store = this._usesInstanceStore( entry ) === true ? entry.layout.store : null;
+
+			if ( store !== null && store.capacity >= entry.count ) return store.capacity;
+
+			return Math.min( Math.max( entry.batch !== null ? entry.batch.capacity : 64, Math.ceil( entry.count * BATCH_GROWTH / 64 ) * 64 ), this.maxInstances );
+
+		};
 
 		// the clusters per object of a batch: the most detailed level of the geometries of its objects, or the largest
 		// adjacent pair when levels crossfade
@@ -5656,6 +6847,10 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 		const useTransitions = this.lodTransition > 0 && this._shadowPass === false;
 
 		for ( const entry of active ) {
+
+			// the lists of a capture of a static bundle group don't change: their clusters are measured once per capture
+
+			if ( entry.version !== undefined && entry.chunksClusters === entry.objectClusters && entry.chunksTransitions === useTransitions ) continue;
 
 			let maxChunks = 0;
 			let maxPairChunks = 0;
@@ -5678,6 +6873,8 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			entry.maxChunks = maxChunks;
 			entry.maxPairChunks = Math.max( maxChunks, maxPairChunks );
+			entry.chunksClusters = entry.objectClusters;
+			entry.chunksTransitions = useTransitions;
 
 		}
 
@@ -5727,7 +6924,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		if ( rebuild === false ) {
 
-			rebuild = this._addGeometries( record.culling, active ) === false || active.some( ( entry ) => entry.batch !== null && ( entry.maxChunks > entry.batch.maxChunks || entry.maxPairChunks > entry.batch.maxPairChunks ) );
+			rebuild = this._addGeometries( record.culling, active ) === false || this._addRanges( record.culling, active, record ) === false || active.some( ( entry ) => entry.batch !== null && ( entry.maxChunks > entry.batch.maxChunks || entry.maxPairChunks > entry.batch.maxPairChunks ) );
 
 		}
 
@@ -5790,7 +6987,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			if ( record.culling === null ) {
 
-				record.culling = new MeshletCulling( capacity, { shadow: this._shadowPass, occlusion, boundsNode, view, split: this._supportsSplitOcclusion() } );
+				record.culling = new MeshletCulling( capacity, { shadow: this._shadowPass, occlusion, boundsNode, view, split: this._supportsSplitOcclusion(), mvp: this._usesMvp( view ) } );
 
 			} else {
 
@@ -5801,14 +6998,9 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 			}
 
 			this._addGeometries( record.culling, active );
+			this._addRanges( record.culling, active );
 
 			record.poolVersion = this._geometryPool.version;
-
-			// the budgets of the new buffers are checked after a few projections, the occlusion culling needs the visible
-			// clusters of a frame. without it they are checked in this projection, so a render which isn't repeated like
-			// a static shadow map is measured too
-
-			record.readbackProjections = COUNTER_READBACK_INTERVAL - ( occlusion !== null ? 2 : 1 );
 
 			for ( const entry of active ) {
 
@@ -5856,7 +7048,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			for ( let i = 0; i < geometryIndices.length; i ++ ) geometryIndices[ i ] = culling.getGeometry( entry.objectClusters[ i ] );
 
-			batch.update( entry.objects, this, upload, entry.levels, geometryIndices );
+			batch.update( entry.objects, this, upload, entry.levels, geometryIndices, entry.slotCounts );
 			batch.uploadedVersion = entry.version;
 
 			computeNodesBefore.push( ...batch.getComputeNodesBefore( compile ) );
@@ -5868,27 +7060,17 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		const computeNodes = [];
 
-		// the occlusion culling is skipped while it culls few clusters, except in the projections measuring it again.
-		// a measure needs the visible clusters of the previous projections in the same buffers
-
-		const occlusionActive = occlusion !== null && ( record.occlusionSkipped === false || record.readbackProjections >= COUNTER_READBACK_INTERVAL - OCCLUSION_PROBE_PROJECTIONS );
-
-		record.occlusionProjections = occlusionActive === true && record.occlusionVisibility === culling.visibilityAttribute ? record.occlusionProjections + 1 : 0;
-		record.occlusionVisibility = culling.visibilityAttribute;
-
 		// the second phase in the main view needs the depth texture of the render target, and the draws of the first phase
 		// before the second phase in the order of the render list
 
-		const split = culling.split === true && occlusionActive === true && compile === false && renderTarget !== null && renderTarget.depthTexture !== null &&
+		const split = culling.split === true && occlusion !== null && compile === false && renderTarget !== null && renderTarget.depthTexture !== null &&
 			( renderTarget.samples <= 1 || renderTarget.storeMultisampledDepthBuffer !== false ) && active.every( ( entry ) => entry.groupOrder === active[ 0 ].groupOrder );
 
 		culling.pendingRescue = null;
 
 		// the counters are complete after the second phase in the main view, they are read before the culling of the next projection
 
-		if ( culling.split === true && compile === false ) this._readCounters( record, active, record.occlusionMeasured );
-
-		record.occlusionMeasured = record.occlusionProjections >= OCCLUSION_PROBE_PROJECTIONS;
+		if ( culling.split === true && compile === false ) this._readCounters( record, active );
 
 		if ( occlusion !== null ) computeNodes.push( ...occlusion.computeNodes );
 		if ( view !== null && view.computeClear !== null ) computeNodes.push( view.computeClear );
@@ -5907,13 +7089,11 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			// Compile all compute stages asynchronously, without dispatching the culling.
 
-			const skipNodes = occlusion !== null ? culling.skipOcclusionNodes : [];
-
-			renderer._compilationPromises.push( { computeNodes: [ ...cullNodes, ...computeNodes, ...skipNodes ] } );
+			renderer._compilationPromises.push( { computeNodes: [ ...cullNodes, ...computeNodes ] } );
 
 			if ( occlusion !== null ) this._renderOcclusionDepth( occlusion, active );
 
-		} else if ( occlusionActive === true && split === true ) {
+		} else if ( split === true ) {
 
 			// first phase, the clusters visible in the last frame are drawn into the main view. the second phase is dispatched
 			// by the draws of the queues once they are drawn, from the depth of the main view
@@ -5922,7 +7102,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			culling.pendingRescue = setComputeGroup( record.rescueGroup, 'Meshlets / Occlusion Second Phase', occlusion.getComputeNodes( renderTarget.depthTexture, renderTarget.samples ), culling.rescueNodes, batchComputeNodes );
 
-		} else if ( occlusionActive === true ) {
+		} else if ( occlusion !== null ) {
 
 			// first phase, the depth of the clusters visible in the last frame and the second phase
 
@@ -5938,19 +7118,11 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			const name = batchComputeNodes.length > 0 ? 'Meshlets / Cull and Rasterize' : 'Meshlets / Cull';
 
-			if ( occlusion !== null ) {
-
-				renderer.compute( setComputeGroup( group, name, computeNodesBefore, culling.skipOcclusionNodes, view.computeClear !== null ? [ view.computeClear ] : EMPTY_NODES, batchComputeNodes ) );
-
-			} else {
-
-				renderer.compute( setComputeGroup( group, name, cullNodes, computeNodes ) );
-
-			}
+			renderer.compute( setComputeGroup( group, name, cullNodes, computeNodes ) );
 
 		}
 
-		if ( compile === false && culling.split === false ) this._readCounters( record, active, record.occlusionMeasured );
+		if ( compile === false && culling.split === false ) this._readCounters( record, active );
 
 		for ( const entry of active ) {
 
@@ -5960,9 +7132,13 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			if ( batch.resolveMesh !== undefined ) batch.resolveMesh.count = entry.count;
 
+			// the dither queues are drawn while levels of detail or levels of LOD objects can crossfade
+
+			const dither = this.lodTransition > 0 || entry.levelTransition === true;
+
 			for ( const mesh of batch.meshes ) {
 
-				if ( mesh.renderOrder > 0 && this.lodTransition === 0 ) continue;
+				if ( mesh.renderOrder > 0 && dither === false ) continue;
 
 				super.pushRenderItem( renderList, mesh, mesh.geometry, mesh.material, entry.groupOrder, entry.z, null, entry.clippingContext );
 
@@ -5972,7 +7148,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 				for ( const mesh of batch.firstPhaseMeshes ) {
 
-					if ( mesh.drawOrder > 0 && this.lodTransition === 0 ) continue;
+					if ( mesh.drawOrder > 0 && dither === false ) continue;
 
 					super.pushRenderItem( renderList, mesh, mesh.geometry, mesh.material, entry.groupOrder, entry.z, null, entry.clippingContext );
 
@@ -5988,22 +7164,15 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 	 * Reads the counters of the culling of a render list without waiting for the GPU, in each projection whose last
 	 * read is done. The visible clusters which exceeded the budget of the clusters or the queue of a batch were not
 	 * drawn: the budgets grow and the culling is resized in the next projection, so a jump of the camera doesn't drop
-	 * clusters for many frames. Every interval of projections, a read also measures the occlusion culling, and the
-	 * first of these reads calibrates the estimate of a budget. The reads of the interval have their own slot, so the
-	 * reads in between don't delay them.
+	 * clusters for many frames. The first read of an entry calibrates the estimate of its budget.
 	 *
 	 * @private
 	 * @param {Object} record - The record of the render list.
 	 * @param {Array<Object>} entries - The entries drawn in this projection.
-	 * @param {boolean} occlusionMeasured - Whether the occlusion culling of this projection is measured.
 	 */
-	_readCounters( record, entries, occlusionMeasured ) {
+	_readCounters( record, entries ) {
 
-		const measure = record.readback === null && ++ record.readbackProjections >= COUNTER_READBACK_INTERVAL;
-
-		if ( measure === false && record.budgetReadback !== null ) return;
-
-		if ( measure === true ) record.readbackProjections = 0;
+		if ( record.readback !== null ) return;
 
 		const culling = record.culling;
 		const attribute = culling.countersAttribute;
@@ -6011,12 +7180,11 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		const release = () => {
 
-			if ( measure === true ) record.readback = null;
-			else record.budgetReadback = null;
+			record.readback = null;
 
 		};
 
-		const readback = this.renderer.getArrayBufferAsync( attribute ).then( ( buffer ) => {
+		record.readback = this.renderer.getArrayBufferAsync( attribute ).then( ( buffer ) => {
 
 			release();
 
@@ -6074,7 +7242,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 					entry.queueBudget = Math.ceil( visible * CULLING_GROWTH );
 					exceeded = true;
 
-				} else if ( measure === true && entry.queueMeasured === false ) {
+				} else if ( entry.queueMeasured === false ) {
 
 					// the first measure replaces the budget of all clusters, the buffers shrink if much larger
 
@@ -6084,7 +7252,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 				}
 
-				if ( measure === true ) entry.queueMeasured = true;
+				entry.queueMeasured = true;
 
 			}
 
@@ -6110,14 +7278,6 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			}
 
-			if ( measure === true && occlusionMeasured === true ) {
-
-				const occluded = counters[ culling.occludedCounter.value ];
-
-				record.occlusionSkipped = occluded < ( occluded + drawn ) * OCCLUSION_MIN_CULLED;
-
-			}
-
 			if ( exceeded === true ) {
 
 				record.needsResize = true;
@@ -6129,9 +7289,6 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 			}
 
 		} ).catch( release );
-
-		if ( measure === true ) record.readback = readback;
-		else record.budgetReadback = readback;
 
 	}
 
@@ -6162,7 +7319,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		culling.resize( capacity );
 
-		if ( this._addGeometries( culling, entries ) === false ) record.needsResize = true;
+		if ( this._addGeometries( culling, entries ) === false || this._addRanges( culling, entries ) === false ) record.needsResize = true;
 
 		record.poolVersion = this._geometryPool.version;
 
@@ -6189,12 +7346,14 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 	 */
 	_getCullingCapacity( entries, capacities, occlusion, shadow, clusterBudget = 0 ) {
 
-		const capacity = { batches: 0, objects: 0, data: 0, queue: 0, clusters: 0, visibility: 0, visibilityFits: true, chunks: 0, geometries: 0 };
+		const capacity = { batches: 0, objects: 0, data: 0, queue: 0, clusters: 0, visibility: 0, visibilityFits: true, chunks: 0, geometries: 0, ranges: 0 };
 		const geometries = new Set();
+		const ranges = new Set();
 		const maxBindingSize = this._getMaxBindingSize();
 
 		// the queues of the batches whose visible clusters were not measured yet hold all clusters of their objects. if
-		// they exceed the largest buffer, the budgets are shared in proportion, the measures grow them where needed
+		// they exceed the largest buffer or the work items of the unmeasured queues, the budgets are shared in proportion,
+		// the measures grow them where needed
 
 		const queueSize = ( i ) => {
 
@@ -6206,7 +7365,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		};
 
-		const maxQueue = Math.floor( maxBindingSize / 16 / CULLING_GROWTH * 0.9 );
+		const maxQueue = Math.min( Math.floor( maxBindingSize / 16 / CULLING_GROWTH * 0.9 ), MAX_UNMEASURED_WORK_ITEMS );
 
 		let queue = 0;
 
@@ -6250,9 +7409,16 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			}
 
+			for ( const range of entries[ i ].levels ) {
+
+				if ( range !== null ) ranges.add( range );
+
+			}
+
 		}
 
 		capacity.geometries = Math.min( Math.max( geometries.size * 2, 64 ), MAX_GEOMETRIES );
+		capacity.ranges = Math.min( Math.max( ranges.size * 2, 64 ), Math.floor( maxBindingSize / 2 / ( RANGE_STRIDE * 16 ) ) );
 
 		// room for more batches and objects without creating the culling again, the capacities of the batches have
 		// room for more objects as well. the buffers are limited by the maximum size of a storage buffer binding
@@ -6440,7 +7606,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		if ( record === undefined ) {
 
-			record = { entries: [], lookup: new Map(), staticGroups: new Map(), view: null, culling: null, projectionId: - 1, staticInstanceCount: 0, poolVersion: - 1, clusterBudget: 0, needsResize: false, readback: null, budgetReadback: null, readbackProjections: 0, lodBias: 1, occlusionSkipped: false, occlusionOverflow: false, occlusionProjections: 0, occlusionVisibility: null, occlusionMeasured: false, rescueGroup: [] };
+			record = { entries: [], lookup: new Map(), staticGroups: new Map(), view: null, culling: null, projectionId: - 1, staticInstanceCount: 0, poolVersion: - 1, clusterBudget: 0, needsResize: false, readback: null, lodBias: 1, occlusionOverflow: false, rescueGroup: [] };
 
 			this._renderListBatches.set( renderList, record );
 			this._records.add( new WeakRef( record ) );
@@ -6517,6 +7683,11 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 				objectClusters: [],
 				groups: [],
 				levels: [],
+				slotCounts: null,
+				layout: null,
+				hasLevels: false,
+				levelTransition: false,
+				rangeTable: null,
 				count: 0,
 				projectionId: - 1,
 				unusedProjections: 0,
@@ -6524,16 +7695,20 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 				z: 0,
 				clippingContext: null,
 				source: null,
-				queueBudget: Infinity, // all clusters until measured, so a single render like a shadow map isn't incomplete
+				queueBudget: UNMEASURED_QUEUE_BUDGET,
 				queueMeasured: false,
 				maxChunks: 0,
 				maxPairChunks: 0,
+				chunksClusters: null,
+				chunksTransitions: false,
 				geometryIndices: null,
 				batch: null
 			};
 
 			byShadow.set( key, entry );
 			record.entries.push( entry );
+
+			if ( material.hasEventListener( 'dispose', this._onMaterialDispose ) === false ) material.addEventListener( 'dispose', this._onMaterialDispose );
 
 		}
 
@@ -6544,6 +7719,8 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 			entry.objectClusters.length = 0;
 			entry.groups.length = 0;
 			entry.levels.length = 0;
+			entry.hasLevels = false;
+			entry.levelTransition = false;
 			entry.count = 0;
 
 		}
@@ -6574,9 +7751,91 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		}
 
+		// the static bundle groups with removed objects of the geometry, which keep their slots, are captured again
+		// without them, so the geometry isn't added to the geometry pool again, see keepSlots()
+
+		const disposed = new Set( groups !== undefined ? groups.values() : undefined );
+
+		if ( clusters !== undefined ) disposed.add( clusters );
+
+		for ( const reference of this._records ) {
+
+			const record = reference.deref();
+
+			if ( record === undefined ) continue;
+
+			for ( const [ bundleGroup, data ] of record.staticGroups ) {
+
+				for ( const entry of data.entries ) {
+
+					if ( entry.slotCounts !== null && entry.objectClusters.some( ( objectClusters, i ) => entry.levels[ i ] === DEAD_LEVEL && disposed.has( objectClusters ) ) ) {
+
+						data.pending = true;
+						data.compact = true;
+
+						if ( this._staticLayouts.has( bundleGroup ) === true ) this._staticLayouts.get( bundleGroup ).compact = true;
+
+					}
+
+				}
+
+			}
+
+		}
+
 		this._clusters.delete( geometry );
 		this._groupClusters.delete( geometry );
 		this._geometryStates.delete( geometry );
+
+	}
+
+	/**
+	 * Frees the batches of a disposed material.
+	 *
+	 * @private
+	 * @param {Material} material - The material.
+	 */
+	_disposeMaterial( material ) {
+
+		material.removeEventListener( 'dispose', this._onMaterialDispose );
+
+		for ( const reference of this._records ) {
+
+			const record = reference.deref();
+
+			if ( record === undefined ) continue;
+
+			for ( let i = record.entries.length - 1; i >= 0; i -- ) {
+
+				const entry = record.entries[ i ];
+
+				if ( entry.material !== material ) continue;
+
+				if ( entry.batch !== null ) entry.batch.dispose();
+
+				record.entries.splice( i, 1 );
+
+			}
+
+			record.lookup.delete( material );
+
+			// static bundle groups are captured again
+
+			for ( const [ bundleGroup, data ] of record.staticGroups ) {
+
+				if ( data.entries.some( ( entry ) => entry.material === material ) === false ) continue;
+
+				for ( const entry of data.entries ) {
+
+					if ( entry.batch !== null ) entry.batch.dispose();
+
+				}
+
+				record.staticGroups.delete( bundleGroup );
+
+			}
+
+		}
 
 	}
 
@@ -6650,6 +7909,78 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 		}
 
 		return true;
+
+	}
+
+	/**
+	 * Adds the distance ranges of the levels of LOD objects of the given entries to the table of the culling, or writes
+	 * them again if they changed.
+	 *
+	 * @private
+	 * @param {MeshletCulling} culling - The culling.
+	 * @param {Array<Object>} entries - The entries.
+	 * @param {?Object} [record=null] - The record of the culling, whose unused ranges are freed when the table is full.
+	 * @return {boolean} Whether all ranges were added, `false` if the culling is full.
+	 */
+	_addRanges( culling, entries, record = null ) {
+
+		for ( const entry of entries ) {
+
+			if ( entry.hasLevels === false ) continue;
+
+			// the ranges of a static bundle group change with its capture only: they are added once per table of the culling
+
+			if ( entry.version !== undefined && entry.batch !== null && entry.batch.uploadedVersion === entry.version && entry.rangeTable === culling.rangeIndices ) continue;
+
+			const levels = entry.levels;
+
+			// the level of the slots of removed objects, and of the slots beyond the instances of objects in them
+
+			if ( entry.slotCounts !== null && this._addRange( culling, DEAD_LEVEL, record ) === 0 ) return false;
+
+			for ( let i = 0, l = levels.length; i < l; i ++ ) {
+
+				const range = levels[ i ];
+
+				if ( range !== null && range !== levels[ i - 1 ] && this._addRange( culling, range, record ) === 0 ) return false;
+
+			}
+
+			entry.rangeTable = culling.rangeIndices;
+
+		}
+
+		return true;
+
+	}
+
+	/**
+	 * Adds a distance range to the table of the culling. When the table is full, the ranges which no entry of the record
+	 * uses anymore, like the ranges of removed LOD objects, are freed first.
+	 *
+	 * @private
+	 * @param {MeshletCulling} culling - The culling.
+	 * @param {Object} range - The distance range.
+	 * @param {?Object} record - The record of the culling, or `null` to not free ranges.
+	 * @return {number} The index of the range, `0` if the table is full.
+	 */
+	_addRange( culling, range, record ) {
+
+		const index = culling.addRange( range );
+
+		if ( index !== 0 || record === null ) return index;
+
+		const ranges = new Set( [ DEAD_LEVEL ] );
+
+		for ( const entry of record.entries ) for ( const level of entry.levels ) ranges.add( level );
+
+		for ( const data of record.staticGroups.values() ) {
+
+			for ( const entry of data.entries ) for ( const level of entry.levels ) ranges.add( level );
+
+		}
+
+		return culling.freeRanges( ranges ) > 0 ? culling.addRange( range ) : 0;
 
 	}
 
@@ -6747,24 +8078,35 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		this._checkedGeometries.add( geometry );
 
-		const state = [];
+		// the state is compared in place, without allocations: thousands of geometries are checked every frame
 
-		for ( const [ name, attribute ] of [[ 'index', geometry.index ], ...Object.entries( geometry.attributes ) ] ) {
+		let state = this._geometryStates.get( geometry );
 
-			state.push( name, attribute );
+		const previous = state !== undefined;
 
-			if ( attribute === null ) continue;
+		if ( previous === false ) {
 
-			const buffer = attribute.isInterleavedBufferAttribute === true ? attribute.data : attribute;
-			const version = attribute.isInstancedBufferAttribute === true ? 0 : buffer.version;
-
-			state.push( buffer, version, buffer.array, attribute.count, attribute.itemSize, attribute.normalized, attribute.offset, buffer.stride );
+			state = [];
+			this._geometryStates.set( geometry, state );
 
 		}
 
-		const previous = this._geometryStates.get( geometry );
+		_stateChanged = false;
 
-		if ( previous !== undefined && ( previous.length !== state.length || previous.some( ( value, i ) => value !== state[ i ] ) ) ) {
+		let length = writeAttributeState( state, 0, 'index', geometry.index );
+
+		const attributes = geometry.attributes;
+
+		for ( const name in attributes ) length = writeAttributeState( state, length, name, attributes[ name ] );
+
+		if ( state.length !== length ) {
+
+			state.length = length;
+			_stateChanged = true;
+
+		}
+
+		if ( previous === true && _stateChanged === true ) {
 
 			this._disposeGeometry( geometry );
 
@@ -6775,9 +8117,62 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		}
 
-		this._geometryStates.set( geometry, state );
+	}
+
+}
+
+// whether a state written by writeAttributeState() differs from the previous one
+
+let _stateChanged = false;
+
+/**
+ * Writes a value of the state of a geometry, see MeshletDrawingPipeline#_updateGeometry().
+ *
+ * @private
+ * @param {Array} state - The state.
+ * @param {number} index - The index of the value.
+ * @param {any} value - The value.
+ */
+function writeStateValue( state, index, value ) {
+
+	if ( state[ index ] !== value ) {
+
+		state[ index ] = value;
+		_stateChanged = true;
 
 	}
+
+}
+
+/**
+ * Writes the state of an attribute of a geometry: the buffer, its version and its layout.
+ *
+ * @private
+ * @param {Array} state - The state.
+ * @param {number} offset - The index of the first value.
+ * @param {string} name - The name of the attribute.
+ * @param {?BufferAttribute} attribute - The attribute.
+ * @return {number} The index after the values of the attribute.
+ */
+function writeAttributeState( state, offset, name, attribute ) {
+
+	writeStateValue( state, offset ++, name );
+	writeStateValue( state, offset ++, attribute );
+
+	if ( attribute === null ) return offset;
+
+	const buffer = attribute.isInterleavedBufferAttribute === true ? attribute.data : attribute;
+
+	writeStateValue( state, offset ++, buffer );
+	writeStateValue( state, offset ++, attribute.isInstancedBufferAttribute === true ? 0 : buffer.version );
+	writeStateValue( state, offset ++, buffer.array );
+	writeStateValue( state, offset ++, attribute.count );
+	writeStateValue( state, offset ++, attribute.itemSize );
+	writeStateValue( state, offset ++, attribute.normalized );
+	writeStateValue( state, offset ++, attribute.offset );
+	writeStateValue( state, offset ++, buffer.stride );
+
+	return offset;
 
 }
 
@@ -6851,18 +8246,21 @@ function getEntrySets( entries ) {
  */
 function isSameObjects( a, b ) {
 
-	// the world matrices of objects with a position node are deformed per material, they are not shared
+	// the world matrices of objects with a position node are deformed per material, they are not shared. the position
+	// node of the impostors only turns their cards, their instances are not deformed
 
 	if ( a.instanced !== b.instanced || a.count !== b.count || a.objects.length !== b.objects.length ) return false;
-	if ( isDeformedMaterial( a.material ) || isDeformedMaterial( b.material ) ) return false;
+	if ( ( isDeformedMaterial( a.material ) && a.clusters.isImpostor !== true ) || ( isDeformedMaterial( b.material ) && b.clusters.isImpostor !== true ) ) return false;
 
 	// the instance data of the batches has the layout of the instanced attributes of their geometries
 
 	if ( a.clusters.instancedAttributes.length !== b.clusters.instancedAttributes.length ) return false;
+	if ( ( a.slotCounts === null ) !== ( b.slotCounts === null ) ) return false;
 
 	for ( let i = 0; i < a.objects.length; i ++ ) {
 
 		if ( a.objects[ i ] !== b.objects[ i ] || a.levels[ i ] !== b.levels[ i ] ) return false;
+		if ( a.slotCounts !== null && a.slotCounts[ i ] !== b.slotCounts[ i ] ) return false;
 
 	}
 
@@ -6870,4 +8268,224 @@ function isSameObjects( a, b ) {
 
 }
 
-export { MeshletDrawingPipeline, MeshletBatch, cacheAttributes, createDebugMaterial, createDrawMaterial, createOcclusion, createDitherMask, getQueueCapacity, CULLED, LOD_MASK };
+/**
+ * Returns `true` if the given capture of the shared layout of a static entry holds the objects captured by an entry,
+ * in the same order.
+ *
+ * @private
+ * @param {?Object} capture - The capture of the layout.
+ * @param {Object} entry - The entry captured again.
+ * @return {boolean} Whether the captures are the same.
+ */
+function isSameCapture( capture, entry ) {
+
+	if ( capture === null || capture.objects.length !== entry.objects.length ) return false;
+
+	for ( let i = 0, l = entry.objects.length; i < l; i ++ ) {
+
+		if ( capture.objects[ i ] !== entry.objects[ i ] || capture.groups[ i ] !== entry.groups[ i ] || capture.levels[ i ] !== entry.levels[ i ] || capture.objectClusters[ i ] !== entry.objectClusters[ i ] ) return false;
+
+	}
+
+	return true;
+
+}
+
+/**
+ * Returns `true` if the capture of a static bundle group is the capture of the shadow passes too: all objects of the
+ * group are drawn by the GPU-driven pipeline in slots of the shared layouts and cast shadows. The projection marks
+ * the captures with objects of the regular pipeline, see MeshletDrawingPipeline#_replayCapture().
+ *
+ * @private
+ * @param {Object} data - The data of the static bundle group in the render list.
+ * @return {boolean} Whether the capture holds all objects.
+ */
+function isCompleteCapture( data ) {
+
+	if ( data.pending === true || data.items.length > 0 ) return false;
+
+	for ( const entry of data.entries ) {
+
+		// an entry without objects in this capture keeps the slots of its removed objects in all render lists
+
+		if ( entry.layout === null ) {
+
+			for ( const level of entry.levels ) {
+
+				if ( level !== DEAD_LEVEL ) return false;
+
+			}
+
+			continue;
+
+		}
+
+		for ( const object of entry.layout.capture.objects ) {
+
+			if ( object.castShadow !== true ) return false;
+
+		}
+
+	}
+
+	return true;
+
+}
+
+/**
+ * Copies the elements of an array into another array, which keeps its storage.
+ *
+ * @private
+ * @param {Array} target - The array written.
+ * @param {Array} source - The array read.
+ */
+function copyList( target, source ) {
+
+	target.length = source.length;
+
+	for ( let i = 0, l = source.length; i < l; i ++ ) target[ i ] = source[ i ];
+
+}
+
+/**
+ * Keeps the slots of the objects of an entry of a static bundle group captured again, so only the objects which changed
+ * are written: the objects of the last capture keep their positions in the lists of the entry. A removed object leaves
+ * its slots with the level which selects nothing, see DEAD_LEVEL, until a new object with as many instances or fewer
+ * takes them in a later capture, after they were written. The other new objects are added after the last slot. The
+ * entry keeps the layout of the capture, which writes all moved objects again, if the slots don't fit into its batch
+ * or most of them are dead, or when the geometry of a removed object was disposed.
+ *
+ * @private
+ * @param {Object} entry - The entry, with the objects of the capture and of the last capture.
+ * @param {boolean} compact - Whether the entry keeps the layout of the capture.
+ * @return {number} The slots added to the slots of the captured objects.
+ */
+function keepSlots( entry, compact ) {
+
+	const previous = entry.previous;
+
+	entry.previous = null;
+
+	if ( previous === null || entry.batch === null || compact === true ) return 0;
+
+	const { objects, objectClusters, groups, levels } = entry;
+	const countOf = ( object ) => object.isInstancedMesh === true ? object.count : 1;
+
+	const positions = new Map();
+
+	for ( let i = 0; i < objects.length; i ++ ) {
+
+		const list = positions.get( objects[ i ] );
+
+		if ( list === undefined ) positions.set( objects[ i ], [ i ] );
+		else list.push( i );
+
+	}
+
+	const kept = { objects: [], objectClusters: [], groups: [], levels: [], slotCounts: [] };
+	const placed = new Uint8Array( objects.length );
+	const free = [];
+
+	let live = 0;
+	let dead = 0;
+	let larger = false;
+
+	const place = ( position, i, slotCount ) => {
+
+		kept.objects[ position ] = objects[ i ];
+		kept.objectClusters[ position ] = objectClusters[ i ];
+		kept.groups[ position ] = groups[ i ];
+		kept.levels[ position ] = levels[ i ];
+		kept.slotCounts[ position ] = slotCount;
+
+		placed[ i ] = 1;
+		live += slotCount;
+
+		if ( slotCount !== countOf( objects[ i ] ) ) larger = true;
+
+	};
+
+	for ( let p = 0; p < previous.objects.length; p ++ ) {
+
+		const object = previous.objects[ p ];
+		const slotCount = previous.slotCounts !== null ? previous.slotCounts[ p ] : countOf( object );
+		const list = positions.get( object );
+		const i = list !== undefined && countOf( object ) <= slotCount ? list.find( ( index ) => placed[ index ] === 0 && groups[ index ] === previous.groups[ p ] ) : undefined;
+
+		if ( i !== undefined ) {
+
+			place( p, i, slotCount );
+
+			continue;
+
+		}
+
+		kept.objects[ p ] = object;
+		kept.objectClusters[ p ] = previous.objectClusters[ p ];
+		kept.groups[ p ] = previous.groups[ p ];
+		kept.levels[ p ] = DEAD_LEVEL;
+		kept.slotCounts[ p ] = slotCount;
+
+		dead += slotCount;
+
+		if ( previous.levels[ p ] === DEAD_LEVEL ) free.push( p );
+
+	}
+
+	// the new objects take the fewest free slots they fit in
+
+	for ( let i = 0; i < objects.length; i ++ ) {
+
+		if ( placed[ i ] === 1 ) continue;
+
+		const count = countOf( objects[ i ] );
+
+		let best = - 1;
+
+		for ( let f = 0; f < free.length; f ++ ) {
+
+			const slotCount = kept.slotCounts[ free[ f ] ];
+
+			if ( slotCount >= count && ( best === - 1 || slotCount < kept.slotCounts[ free[ best ] ] ) ) best = f;
+
+		}
+
+		if ( best !== - 1 ) {
+
+			const p = free[ best ];
+
+			free.splice( best, 1 );
+			dead -= kept.slotCounts[ p ];
+
+			place( p, i, kept.slotCounts[ p ] );
+
+		} else {
+
+			place( kept.objects.length, i, count );
+
+		}
+
+	}
+
+	if ( live + dead > entry.batch.capacity || dead > live ) return 0;
+
+	const added = live + dead - entry.count;
+
+	entry.objects = kept.objects;
+	entry.objectClusters = kept.objectClusters;
+	entry.groups = kept.groups;
+	entry.levels = kept.levels;
+	entry.count = live + dead;
+
+	if ( dead > 0 || larger === true ) {
+
+		entry.slotCounts = kept.slotCounts;
+		entry.hasLevels = true;
+
+	}
+
+	return added;
+
+}
+
+export { MeshletDrawingPipeline, MeshletBatch, cacheAttributes, createDebugMaterial, createDrawMaterial, createOcclusion, createDitherMask, createTransitionMask, getQueueCapacity, CULLED, LOD_MASK };

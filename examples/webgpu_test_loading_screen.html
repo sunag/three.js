@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<title>three.js webgpu - test loading screen</title>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
+		<link rel="icon" href="data:,">
+		<link type="text/css" rel="stylesheet" href="example.css">
+		<style>
+			body {
+				background: radial-gradient(circle at 60% 40%, #1b1f27 0%, #07080a 70%);
+				height: 100vh;
+			}
+		</style>
+	</head>
+	<body>
+
+		<div id="info">
+			<a href="https://threejs.org/" target="_blank" rel="noopener" class="logo-link"></a>
+			<div class="title-wrapper">
+				<a href="https://threejs.org/" target="_blank" rel="noopener">three.js</a><span>Test Loading Screen</span>
+			</div>
+			<small>
+				The loading screen driven by scripted loads and a mock renderer, without GPU.<br />
+				<a href="?scenario=files">files</a> · <a href="?scenario=gpu">gpu</a> · <a href="?scenario=long">long</a> · <a href="?scenario=blocked">blocked</a>
+			</small>
+		</div>
+
+		<script type="importmap">
+			{
+				"imports": {
+					"three": "../src/Three.WebGPU.js",
+					"three/addons/": "./jsm/"
+				}
+			}
+		</script>
+
+		<script type="module">
+
+			import { DefaultLoadingManager } from 'three';
+
+			import { LoadingScreen } from 'three/addons/misc/LoadingScreen.js';
+
+			// ?scenario=files ( default ) | gpu | long | blocked
+
+			const scenario = new URLSearchParams( location.search ).get( 'scenario' ) || 'files';
+
+			// the mock renderer: only what the loading screen reads
+
+			const resources = new Set();
+
+			const renderer = {
+				initialized: false,
+				backend: { isWebGPUBackend: true },
+				inspector: { parameters: undefined },
+				info: { resources, beginRender() {} }
+			};
+
+			// a seeded random, the runs are the same
+
+			let seed = 7;
+
+			const random = () => ( seed = ( seed * 16807 ) % 2147483647 ) / 2147483647;
+
+			const busy = ( ms ) => {
+
+				const end = performance.now() + ms;
+
+				while ( performance.now() < end ) { /* the main thread is blocked */ }
+
+			};
+
+			// the events: [ time in ms, action ]
+
+			const events = [];
+
+			const at = ( time, action ) => events.push( [ time, action ] );
+
+			const load = ( url, start, end, error = false ) => {
+
+				at( start, () => DefaultLoadingManager.itemStart( url ) );
+				at( end, () => {
+
+					if ( error ) DefaultLoadingManager.itemError( url );
+
+					DefaultLoadingManager.itemEnd( url );
+
+				} );
+
+			};
+
+			const gltf = ( folder, name, textures, start, duration ) => {
+
+				// the loader and its file loader start the glTF, the loader ends it after the parse
+
+				const url = `${ folder }${ name }.gltf`;
+
+				at( start, () => DefaultLoadingManager.itemStart( url ) );
+				load( url, start, start + 350 );
+				load( `${ folder }${ name }.bin`, start + 400, start + 900 );
+
+				textures.forEach( ( texture, i ) => load( `${ folder }${ texture }`, start + 450 + i * 40, start + 1000 + i * duration / textures.length ) );
+
+				at( start + 1100 + duration, () => DefaultLoadingManager.itemEnd( url ) );
+
+			};
+
+			const gpu = ( time, type, names, size ) => {
+
+				at( time, () => {
+
+					for ( const name of names ) resources.add( { type, size: Math.round( size * ( 0.5 + random() ) ), name } );
+
+				} );
+
+			};
+
+			const helmet = [ 'Default_albedo.jpg', 'Default_normal.jpg', 'Default_metalRoughness.jpg', 'Default_emissive.jpg', 'Default_AO.jpg' ];
+			const materials = [ 'MeshStandardNodeMaterial', 'MeshPhysicalNodeMaterial', 'MeshBasicNodeMaterial', 'ShadowNodeMaterial', 'SpriteNodeMaterial', 'PostProcessing' ];
+
+			at( 300, () => renderer.initialized = true );
+
+			if ( scenario === 'gpu' ) {
+
+				// no files: the progress is unknown
+
+				gpu( 400, 'programs', materials.slice( 0, 3 ), 24000 );
+				gpu( 900, 'attributes', [ 'position', 'normal', 'uv', 'position', 'normal' ], 180000 );
+				gpu( 1000, 'indexAttributes', [ 'index', 'index' ], 60000 );
+				gpu( 1500, 'textures', [ 'shadowMap', 'pmrem', 'depth' ], 4194304 );
+				gpu( 2100, 'storageAttributes', [ 'positions', 'velocities', 'colors' ], 1572864 );
+				gpu( 2600, 'programs', materials.slice( 3 ), 24000 );
+				gpu( 2700, 'uniformBuffers', [ 'render', 'object', 'frame' ], 256 );
+				at( 3400, () => renderer.info.beginRender( null, null, null ) );
+
+			} else if ( scenario === 'long' ) {
+
+				// many files over a long time
+
+				const sponza = [ 'arch', 'bricks', 'ceiling', 'column_a', 'column_b', 'column_c', 'curtain', 'details', 'fabric', 'flagpole', 'floor', 'lion', 'roof', 'vase' ].map( ( name ) => `textures/sponza_${ name }_diff.jpg` );
+
+				gltf( 'models/gltf/Sponza/glTF/', 'Sponza', sponza, 150, 9000 );
+				gltf( 'models/gltf/DamagedHelmet/glTF/', 'DamagedHelmet', helmet, 2500, 4000 );
+
+				const files = [ 'textures/equirectangular/royal_esplanade_1k.hdr', 'textures/water/Water_1_M_Normal.jpg', 'textures/lensflare/lensflare0.png', 'sounds/376737_Skullbeatz___Bad_Cat_Maste.mp3', 'models/fbx/Samba Dancing.fbx', 'textures/noise/blue_noise_64.png', 'luts/Bourbon 64.CUBE', 'fonts/helvetiker_regular.typeface.json' ];
+
+				files.forEach( ( url, i ) => load( url, 300 + i * 300, 5000 + i * 1000, url.endsWith( '.CUBE' ) ) );
+
+				gpu( 3000, 'programs', materials.slice( 0, 4 ), 24000 );
+				gpu( 5200, 'textures', [ 'albedo', 'normal', 'pmrem', 'shadowMap' ], 4194304 );
+				gpu( 9800, 'attributes', [ 'position', 'normal', 'uv', 'tangent' ], 280000 );
+				gpu( 10200, 'indexAttributes', [ 'index', 'index', 'index' ], 90000 );
+				gpu( 11000, 'storageAttributes', [ 'instances', 'visibility' ], 2097152 );
+				gpu( 11800, 'programs', materials.slice( 4 ), 24000 );
+				gpu( 12000, 'uniformBuffers', [ 'render', 'object' ], 256 );
+				at( 14000, () => renderer.info.beginRender( null, null, null ) );
+
+			} else {
+
+				// files and blocked: a glTF with its bin and textures, standalone files, a file which fails, then the GPU
+
+				gltf( 'models/gltf/DamagedHelmet/glTF/', 'DamagedHelmet', helmet, 120, 1500 );
+
+				load( 'textures/equirectangular/royal_esplanade_1k.hdr', 180, 1700 );
+				load( 'textures/decals/decal-normal.ktx2', 1000, 1300, true );
+				load( 'textures/lensflare/lensflare0.png', 1100, 2900 );
+
+				gpu( 2000, 'programs', materials.slice( 0, 2 ), 24000 );
+				gpu( 3000, 'programs', materials.slice( 2 ), 24000 );
+				gpu( 3100, 'textures', [ 'albedo', 'normal', 'metalRoughness', 'emissive', 'AO', 'pmrem' ], 4194304 );
+				gpu( 3150, 'attributes', [ 'position', 'normal', 'uv', 'tangent' ], 180000 );
+				gpu( 3200, 'indexAttributes', [ 'index' ], 90000 );
+				gpu( 3700, 'storageAttributes', [ 'positions', 'velocities' ], 1572864 );
+				gpu( 3750, 'uniformBuffers', [ 'render', 'object', 'frame' ], 256 );
+				at( 4400, () => renderer.info.beginRender( null, null, null ) );
+
+			}
+
+			// the events run in order with their intervals, a blocked main thread delays the next ones
+
+			events.sort( ( a, b ) => a[ 0 ] - b[ 0 ] );
+
+			const loadingScreen = new LoadingScreen( renderer ).show();
+
+			const run = ( index ) => {
+
+				const [ time, action ] = events[ index ];
+
+				action();
+
+				if ( scenario === 'blocked' && random() < 0.5 ) busy( 200 + random() * 600 );
+
+				if ( index + 1 < events.length ) setTimeout( () => run( index + 1 ), events[ index + 1 ][ 0 ] - time );
+
+			};
+
+			setTimeout( () => run( 0 ), events[ 0 ][ 0 ] );
+
+			// the state for a test runner
+
+			const watch = () => {
+
+				if ( loadingScreen.domElement.isConnected ) requestAnimationFrame( watch );
+				else document.body.dataset.state = 'ended';
+
+			};
+
+			requestAnimationFrame( watch );
+
+		</script>
+
+	</body>
+</html>
