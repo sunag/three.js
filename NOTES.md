@@ -9,6 +9,8 @@ Branch de transporte para continuar em outro PC. **Não é PR.** Antes de abrir 
 - `examples/image.png` = screenshot de referência (time 17.49, sol baixo, Inspector aberto, 76 fps).
 - `examples/drive.html` + `examples/_scratch/` (Car, Trails, Spray, Retro, Movie, island*.html…) = versão com carro; `_scratch` está em `.git/info/exclude` aqui, foi adicionado com `-f`.
 
+**Depois do checkout: `npm run build`** (não commitar `build/`). A base tem `ab333641ef` (`ViewportDepthTextureNode`: formato da cópia = formato do depth buffer, 32-bit float com reversed depth). Só existe nesta branch, não em `dev`, e os exemplos importam de `build/`: sem rebuild aparece `copyFramebufferToTexture: Source and destination formats do not match.` Candidato a PR separado.
+
 ## Referência visual
 
 - **horizon-drive** (`c:\host\htdocs\horizon-drive`, jogo próprio): é a referência de look. Olhar primeiro lá. `horizon-drive/tropical.html` tinha cáusticas, cor da água, cirrus, cumulus e areia melhores → foram portados.
