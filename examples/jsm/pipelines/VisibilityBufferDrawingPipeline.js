@@ -4,9 +4,7 @@ import {
 	IndexNode,
 	FrontSide,
 	Mesh,
-	BoxGeometry,
-	BufferGeometry,
-	Float32BufferAttribute
+	BoxGeometry
 } from 'three/webgpu';
 
 import {
@@ -26,7 +24,6 @@ import { MESHLET_SIZE } from '../utils/MeshletGeometryUtils.js';
 const SUBPIXEL_SCALE = 256;
 
 let _resolveGeometry = null;
-let _fullscreenGeometry = null;
 
 // the instance index of the resolve boxes and the hardware clusters, a distinct node from the instance index of materials,
 // which is replaced by the index of the instance in its instanced mesh
@@ -467,10 +464,11 @@ class VisibilityBufferBatch extends MeshletBatch {
 
 			} );
 
-			// the depth test and the payload don't fit into one atomic word, so the pixels of the triangles are visited twice:
-			// all triangles of the cluster write their depth, then the ones which are still the closest in a pixel write their
-			// payload. a closer triangle of another cluster overwrites the payload after its own depth. the second visit is
-			// limited to the pixels whose depth the triangle has written. the payload is only stored and not atomic: the
+			// the depth test and the payload don't fit into one atomic word. a triangle which writes the depth of an empty pixel
+			// writes its payload at once: a farther triangle can only write its payload after it if it wrote its depth before.
+			// the other pixels whose depth the triangle has written are visited again when all triangles of the cluster have
+			// written their depths, and the triangles which are still the closest write their payload. a closer triangle of
+			// another cluster overwrites the payload after its own depth. the payload is only stored and not atomic: the
 			// atomic functions lock the memory, also to load, and loads which aren't atomic can miss the stores of other threads
 
 			const software = hardware.not().and( mode.equal( 1 ) ).toVar();
@@ -524,18 +522,25 @@ class VisibilityBufferBatch extends MeshletBatch {
 
 								If( z.greaterThan( 0.0 ).and( z.lessThanEqual( 1.0 ) ), () => {
 
+									// in the second visit, the maximum doesn't change the depth written in the first visit or by a closer
+									// triangle, a faster atomic load
+
+									const closest = atomicMax( screenDepthAtomic.element( pixelIndex ), depth ).toVar();
+
 									If( phase.equal( 0 ), () => {
 
-										If( atomicMax( screenDepthAtomic.element( pixelIndex ), depth ).lessThan( depth ), () => {
+										If( closest.equal( 0 ), () => {
+
+											screenPayload.element( pixelIndex ).assign( payload );
+
+										} ).ElseIf( closest.lessThan( depth ), () => {
 
 											writtenMin.assign( min( writtenMin, ivec2( x, y ) ) );
 											writtenMax.assign( max( writtenMax, ivec2( x, y ) ) );
 
 										} );
 
-									} ).ElseIf( depth.equal( atomicMax( screenDepthAtomic.element( pixelIndex ), depth ) ), () => {
-
-										// the maximum doesn't change the depth written in the first visit or by a closer triangle, a faster atomic load
+									} ).ElseIf( closest.equal( depth ), () => {
 
 										screenPayload.element( pixelIndex ).assign( payload );
 
@@ -621,6 +626,15 @@ class VisibilityBufferBatch extends MeshletBatch {
 
 		const vResolveInstance = varyingProperty( 'uint', 'vVisibilityBufferInstance' );
 
+		// the boxes of many objects cost more vertices than the pixels of the screen, and deformations which can't be bounded
+		// have no box: one fullscreen quad resolves the batch instead, see update(). the faces of the box at -z and +z cover
+		// the screen, the winding culls one of them, the other faces have no area
+
+		this.fullscreen = uniform( 0 );
+
+		const fullscreen = this.fullscreen.greaterThan( 0 );
+		const fullscreenPosition = vec4( positionGeometry.xy.mul( 4.0 ), 0.0, 1.0 );
+
 		const boxMin = uniform( clusters.boundingBox.min.clone() );
 		const boxSize = uniform( clusters.boundingBox.max.clone().sub( clusters.boundingBox.min ) );
 
@@ -642,13 +656,13 @@ class VisibilityBufferBatch extends MeshletBatch {
 				const boxPosition = positionGeometry.add( 0.5 ).mul( boxSize.add( margin.mul( 2 ) ) ).add( boxMin.sub( margin ) );
 				const clipPosition = cameraProjectionMatrix.mul( cameraViewMatrix ).mul( instanceWorld.element( drawInstanceIndex ) ).mul( vec4( boxPosition, 1.0 ) );
 
-				return select( this.unbounded.greaterThan( 0 ).or( culled ), vec4( 0 ), clipPosition );
+				return select( fullscreen, fullscreenPosition, select( culled, vec4( 0 ), clipPosition ) );
 
 			}
 
 			const boxPosition = positionGeometry.add( 0.5 ).mul( boxSize ).add( boxMin );
 
-			return select( culled, vec4( 0 ), cameraProjectionMatrix.mul( cameraViewMatrix ).mul( instanceWorld.element( drawInstanceIndex ) ).mul( vec4( boxPosition, 1.0 ) ) );
+			return select( fullscreen, fullscreenPosition, select( culled, vec4( 0 ), cameraProjectionMatrix.mul( cameraViewMatrix ).mul( instanceWorld.element( drawInstanceIndex ) ).mul( vec4( boxPosition, 1.0 ) ) ) );
 
 		} )();
 
@@ -666,7 +680,7 @@ class VisibilityBufferBatch extends MeshletBatch {
 		const workItem = workQueue.element( item );
 		const ownedByBatch = item.lessThan( min( workQueueCountRead.element( 0 ), maxWorkItems ) );
 		const instId = workItem.x;
-		const ownedByBox = ownedByBatch.and( instId.equal( vResolveInstance ) );
+		const ownedByBox = ownedByBatch.and( fullscreen.or( instId.equal( vResolveInstance ) ) );
 		const megaTriangleIndex = workItem.y.add( workItem.w.mul( MESHLET_SIZE ) ).add( payload.mod( MESHLET_SIZE ) );
 
 		// the index of the instance in its instanced mesh, like the instance index of the material in the regular draws
@@ -832,27 +846,6 @@ class VisibilityBufferBatch extends MeshletBatch {
 
 		this.meshes.push( this.resolveMesh, this.hwMesh );
 
-		// deformations which can't be bounded are resolved by one fullscreen triangle instead of the boxes
-
-		if ( deformed === true ) {
-
-			if ( _fullscreenGeometry === null ) {
-
-				_fullscreenGeometry = new BufferGeometry();
-				_fullscreenGeometry.setAttribute( 'position', new Float32BufferAttribute( [ - 1, - 1, 0, 3, - 1, 0, - 1, 3, 0 ], 3 ) );
-
-			}
-
-			const fullscreenVertex = select( this.unbounded.greaterThan( 0 ), vec4( positionGeometry.xy, 0.0, 1.0 ), vec4( 0 ) );
-
-			this.fullscreenMesh = new Mesh( _fullscreenGeometry, createResolveMaterial( fullscreenVertex, ownedByBatch ) );
-			this.fullscreenMesh.frustumCulled = false;
-			this.fullscreenMesh.receiveShadow = receiveShadow;
-
-			this.meshes.push( this.fullscreenMesh );
-
-		}
-
 	}
 
 	relocate() {
@@ -875,6 +868,13 @@ class VisibilityBufferBatch extends MeshletBatch {
 		const pipeline = parameters[ 1 ];
 
 		this.maxRasterSize.value = pipeline.maxRasterSize;
+
+		// one box per object, or one fullscreen quad if the vertices of the boxes outnumber the pixels
+
+		const fullscreen = ( this.unbounded !== null && this.unbounded.value > 0 ) || this.count * _resolveGeometry.index.count > this.view.width * this.view.height;
+
+		this.fullscreen.value = fullscreen ? 1 : 0;
+		this.resolveMesh.count = fullscreen ? 1 : this.count;
 
 	}
 
@@ -918,11 +918,11 @@ class VisibilityBufferDrawingPipeline extends MeshletDrawingPipeline {
 	 * @param {number} [parameters.maxRasterSize=8] - The maximum screen-space size in pixels of triangles rasterized in software.
 	 * @param {boolean} [parameters.debug=false] - Whether the clusters should be shown with a flat color each instead of the material.
 	 * @param {boolean} [parameters.occlusionCulling=true] - Whether the clusters hidden by other clusters should be culled.
-	 * @param {boolean} [parameters.clusterHierarchy=false] - Whether the levels of detail of the geometries are a hierarchy of clusters.
+	 * @param {boolean} [parameters.dag=false] - Whether the levels of detail of the geometries are a DAG of meshlet groups, so each region selects its own level.
 	 */
-	constructor( { lodThreshold, lodTransition, transitionScreenRadius, shadowLodThreshold, maxRasterSize = 8, debug, occlusionCulling, clusterHierarchy } = {} ) {
+	constructor( { lodThreshold, lodTransition, transitionScreenRadius, shadowLodThreshold, maxRasterSize = 8, debug, occlusionCulling, dag } = {} ) {
 
-		super( { lodThreshold, lodTransition, transitionScreenRadius, shadowLodThreshold, debug, occlusionCulling, clusterHierarchy } );
+		super( { lodThreshold, lodTransition, transitionScreenRadius, shadowLodThreshold, debug, occlusionCulling, dag } );
 
 		this._hardware = false;
 
@@ -936,23 +936,6 @@ class VisibilityBufferDrawingPipeline extends MeshletDrawingPipeline {
 		 * @default 8
 		 */
 		this.maxRasterSize = maxRasterSize;
-
-	}
-
-	_supportsSplitOcclusion() {
-
-		// the visibility buffer is drawn before the main view
-
-		return false;
-
-	}
-
-	_usesMvp( view ) {
-
-		// the software rasterizer of the main view reads the view projections of the world matrices, shadow passes and
-		// hardware views are drawn by the base pipeline
-
-		return this._shadowPass === false && view !== null && view.hardware === false;
 
 	}
 
@@ -1047,6 +1030,23 @@ class VisibilityBufferDrawingPipeline extends MeshletDrawingPipeline {
 	_getBatchKey( clusters ) {
 
 		return clusters;
+
+	}
+
+	_supportsSplitOcclusion() {
+
+		// the visibility buffer is drawn before the main view
+
+		return false;
+
+	}
+
+	_usesMvp( view ) {
+
+		// the software rasterizer of the main view reads the view projections of the world matrices, shadow passes and
+		// hardware views are drawn by the base pipeline
+
+		return this._shadowPass === false && view !== null && view.hardware === false;
 
 	}
 

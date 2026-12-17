@@ -30,6 +30,8 @@ import {
 	smoothstep, step, texture, textureLoad, transformNormalToView, uniform, uniformArray, varyingProperty, vec2, vec3, vec4, vertexIndex
 } from 'three/tsl';
 
+import { impostorBlendLinear } from '../tsl/utils/ImpostorUtils.js';
+
 // the texels around the silhouettes are filled with the nearest colors up to this distance, so the mipmaps don't
 // blend the background into the edges
 
@@ -49,6 +51,12 @@ const CARD_VERTICES = 6;
 const _emptyTexture = /*@__PURE__*/ new DataTexture( new Uint8Array( 4 ), 1, 1 );
 _emptyTexture.needsUpdate = true;
 
+// the varyings of the card: the views nearest to the camera ( x: the view, y: its blend with the next view, z: the row,
+// w: the height on the card ) and the coordinate on the card
+
+const _vTile = /*@__PURE__*/ varyingProperty( 'vec4', 'vImpostorTile' );
+const _vQuad = /*@__PURE__*/ varyingProperty( 'vec2', 'vImpostorUv' );
+
 /**
  * The views of an object baked into atlases, drawn by impostors: `azimuths` views around the y axis of the object for
  * each elevation, one column per azimuth and one row per elevation. Each atlas is one output of the bake, written in one
@@ -65,12 +73,13 @@ _emptyTexture.needsUpdate = true;
  * The atlas is shared: by the {@link Impostor} meshes drawing it, alone or as levels of LOD objects, and by the meshlet
  * drawing pipelines, which draw it in place of meshes once they are small on the screen, see
  * `MeshletDrawingPipeline.setImpostor()`. It is baked before it is drawn while {@link ImpostorAtlas#needsUpdate} is
- * set, the first time and after a change of the object, or by {@link ImpostorAtlas#bake}. Its material reads the views with {@link ImpostorAtlas#sample}, which blends the two nearest
- * azimuths and dithers between the two nearest elevations, on a card that turns about the y axis of the object toward
+ * set, the first time and after a change of the object, or by {@link ImpostorAtlas#bake}. Its material reads the views with {@link ImpostorAtlas#sample}, which blends the views
+ * nearest to the camera with {@link ImpostorAtlas#impostorBlendNode}, on a card that turns about the y axis of the object toward
  * the camera and tilts with the elevation of the view.
  *
  * The layout of the views ( {@link ImpostorAtlas#azimuths}, {@link ImpostorAtlas#elevations},
- * {@link ImpostorAtlas#maxElevation} ) is set before the atlas is used, the other options before a bake.
+ * {@link ImpostorAtlas#maxElevation} ) and {@link ImpostorAtlas#impostorBlendNode} are set before the atlas is used, the
+ * other options before a bake.
  *
  * ```js
  * const atlas = new ImpostorAtlas( tree );
@@ -135,6 +144,17 @@ class ImpostorAtlas {
 		 * @default 0.8
 		 */
 		this.maxElevation = 0.8;
+
+		/**
+		 * The TSL function that blends the views nearest to the camera into the value of an output, see
+		 * {@link ImpostorAtlas#sample}: `impostorBlendLinear()` or `impostorBlendDither()` of
+		 * {@link module:ImpostorUtils}, or a custom function with their inputs, which reads the views with
+		 * {@link ImpostorAtlas#sampleRow}. Set before the impostor is used.
+		 *
+		 * @type {Function}
+		 * @default impostorBlendLinear
+		 */
+		this.impostorBlendNode = impostorBlendLinear;
 
 		/**
 		 * The width of a view in texels, the height follows the aspect of the object.
@@ -369,9 +389,6 @@ class ImpostorAtlas {
 		const toCamera = select( perspective, modelWorldMatrixInverse.mul( vec4( cameraPosition, 1.0 ) ).xyz.sub( center ), modelWorldMatrixInverse.mul( vec4( viewBackward, 0.0 ) ).xyz );
 		const forward = normalize( toCamera );
 
-		const vTile = varyingProperty( 'vec4', 'vImpostorTile' );
-		const vQuad = varyingProperty( 'vec2', 'vImpostorUv' );
-
 		const positionNode = Fn( ( builder ) => {
 
 			// the corners of the two triangles of the card: x from -1 to 1, y from 0 to 1
@@ -401,8 +418,8 @@ class ImpostorAtlas {
 			const top = max( shiftA.add( halfHeights.element( rowA ) ), shiftB.add( halfHeights.element( rowB ) ) );
 			const height = mix( bottom, top, y );
 
-			vTile.assign( vec4( mod( floor( turn ), azimuths ), fract( turn ), row, height.add( anchor ) ) );
-			vQuad.assign( vec2( x.mul( 0.5 ).add( 0.5 ), y ) );
+			_vTile.assign( vec4( mod( floor( turn ), azimuths ), fract( turn ), row, height.add( anchor ) ) );
+			_vQuad.assign( vec2( x.mul( 0.5 ).add( 0.5 ), y ) );
 
 			// the card seen by the camera stands in front of the object, half its width toward the camera, scaled about the
 			// camera so it covers the same pixels: through the middle of the object, the bottom of the views, the front of
@@ -452,106 +469,76 @@ class ImpostorAtlas {
 	}
 
 	/**
-	 * Returns the value of an output of the bake for the current fragment of the impostor: the two views nearest to
-	 * the azimuth of the camera are blended, weighted by their coverage, the elevation row is dithered per pixel.
-	 * The `albedo` output returns the blended coverage in its alpha. Only valid in the materials of impostors.
+	 * Returns the value of an output of the bake for the current fragment of the impostor: the views nearest to the
+	 * camera, blended by {@link ImpostorAtlas#impostorBlendNode}. The `albedo` output returns the blended coverage in its
+	 * alpha. Only valid in the materials of impostors.
 	 *
 	 * @param {string} [name='albedo'] - The name of the output.
 	 * @return {Node<vec4>} The value.
 	 */
 	sample( name = 'albedo' ) {
 
-		const rows = this._getElevations().length;
+		return this.impostorBlendNode( { atlas: this, name, row: _vTile.z, blend: _vTile.y } );
 
-		const tile = varyingProperty( 'vec4', 'vImpostorTile' );
-		const quad = varyingProperty( 'vec2', 'vImpostorUv' );
+	}
+
+	/**
+	 * Returns the two views of a row nearest to the azimuth of the camera, for the current fragment of the impostor:
+	 * the values of an output and the coverage of the views. They are blended by the blend functions, see
+	 * {@link ImpostorAtlas#impostorBlendNode}. Only valid in the materials of impostors.
+	 *
+	 * @param {string} name - The name of the output.
+	 * @param {Node<float>} row - The row of views.
+	 * @return {{valueA: Node<vec4>, valueB: Node<vec4>, alphaA: Node<float>, alphaB: Node<float>}} The two views.
+	 */
+	sampleRow( name, row ) {
+
+		const rows = this._getElevations().length;
 		const grid = vec2( this.azimuths, rows );
+
+		row = min( row, rows - 1 );
 
 		// the index of the view, rounded: the interpolation of the varying can return 6.9999 for 7, and the next view
 		// would be the eighth column, past the views, instead of the first
 
-		const view = floor( tile.x.add( 0.5 ) );
-		const nextView = mod( view.add( 1 ), this.azimuths );
+		const view = floor( _vTile.x.add( 0.5 ) );
+
+		// the height in the view of the row: the height on the quad above the anchor, at the size of the view in the
+		// world ( see _getRowAnchors() ). The views are stored from the top, the first row of texels of a view is its top,
+		// the quad covers the views of two rows and outside of a view nothing is seen
 
 		const { halfHeights, anchors, tileSize } = this._getFrame();
+
+		const halfHeight = halfHeights.element( int( row ) );
+		const height = _vTile.w.sub( anchors.element( int( row ) ) );
+		const y = float( 0.5 ).sub( height.div( halfHeight.mul( 2 ) ) );
+		const inside = step( 0, y ).mul( step( y, 1 ) );
 
 		// the texels at the borders of a view, half a texel inside
 
 		const border = vec2( 0.5 ).div( tileSize );
+		const inView = clamp( vec2( _vQuad.x, y ), border, vec2( 1 ).sub( border ) );
+		const uvA = vec2( view, row ).add( inView ).div( grid );
+		const uvB = vec2( mod( view.add( 1 ), this.azimuths ), row ).add( inView ).div( grid );
+
+		// the derivatives in the view, the views change between neighbor fragments
+
+		const toView = vec2( 1, float( - 0.5 ).div( halfHeight ) ).div( grid );
+		const gx = vec2( dFdx( _vQuad.x ), dFdx( _vTile.w ) ).mul( toView );
+		const gy = vec2( dFdy( _vQuad.x ), dFdy( _vTile.w ) ).mul( toView );
 
 		const albedoMap = this._getMap( 'albedo' );
-		const map = name === 'albedo' ? null : this._getMap( name );
+		const map = this._getMap( name );
 
-		// the two views nearest to the azimuth of the camera in a row of views
+		const albedoA = albedoMap.sample( uvA ).grad( gx, gy );
+		const albedoB = albedoMap.sample( uvB ).grad( gx, gy );
 
-		const sampleRow = ( row ) => {
-
-			// the height in the view of the row: the height on the quad above the anchor, at the size of the view in the
-			// world ( see _getRowAnchors() ). The views are stored from the top, the first row of texels of a view is its
-			// top, the quad covers the views of two rows and outside of a view nothing is seen
-
-			const halfHeight = halfHeights.element( int( row ) );
-			const height = tile.w.sub( anchors.element( int( row ) ) );
-			const y = float( 0.5 ).sub( height.div( halfHeight.mul( 2 ) ) );
-			const inside = step( 0, y ).mul( step( y, 1 ) );
-
-			const inView = clamp( vec2( quad.x, y ), border, vec2( 1 ).sub( border ) );
-			const uvA = vec2( view, row ).add( inView ).div( grid );
-			const uvB = vec2( nextView, row ).add( inView ).div( grid );
-
-			// the derivatives in the view, the views change between neighbor fragments
-
-			const toView = vec2( 1, float( - 0.5 ).div( halfHeight ) ).div( grid );
-			const gx = vec2( dFdx( quad.x ), dFdx( tile.w ) ).mul( toView );
-			const gy = vec2( dFdy( quad.x ), dFdy( tile.w ) ).mul( toView );
-
-			const albedoA = albedoMap.sample( uvA ).grad( gx, gy );
-			const albedoB = albedoMap.sample( uvB ).grad( gx, gy );
-
-			return {
-				albedoA, albedoB,
-				alphaA: albedoA.a.mul( inside ), alphaB: albedoB.a.mul( inside ),
-				valueA: map !== null ? map.sample( uvA ).grad( gx, gy ) : null,
-				valueB: map !== null ? map.sample( uvB ).grad( gx, gy ) : null
-			};
-
+		return {
+			valueA: map === albedoMap ? albedoA : map.sample( uvA ).grad( gx, gy ),
+			valueB: map === albedoMap ? albedoB : map.sample( uvB ).grad( gx, gy ),
+			alphaA: albedoA.a.mul( inside ),
+			alphaB: albedoB.a.mul( inside )
 		};
-
-		// the views of the two nearest elevation rows and the two nearest azimuths, weighted by their coverage. Dithering
-		// between the rows would show a pattern where the impostors are large on the screen
-
-		const rowA = min( floor( tile.z ), rows - 1 );
-		const rowB = min( rowA.add( 1 ), rows - 1 );
-		const rowBlend = fract( tile.z );
-		const blend = tile.y;
-
-		const lower = sampleRow( rowA );
-		const upper = sampleRow( rowB );
-
-		const weights = [
-			lower.alphaA.mul( float( 1 ).sub( blend ) ).mul( float( 1 ).sub( rowBlend ) ),
-			lower.alphaB.mul( blend ).mul( float( 1 ).sub( rowBlend ) ),
-			upper.alphaA.mul( float( 1 ).sub( blend ) ).mul( rowBlend ),
-			upper.alphaB.mul( blend ).mul( rowBlend )
-		];
-
-		const coverage = weights[ 0 ].add( weights[ 1 ] ).add( weights[ 2 ] ).add( weights[ 3 ] );
-		const sum = max( coverage, 1e-4 );
-
-		const mixViews = ( a, b, c, d ) => a.mul( weights[ 0 ] ).add( b.mul( weights[ 1 ] ) ).add( c.mul( weights[ 2 ] ) ).add( d.mul( weights[ 3 ] ) ).div( sum );
-
-		if ( name === 'albedo' ) {
-
-			// the parts seen by one view only stay solid while the views blend
-
-			const color = mixViews( lower.albedoA.rgb, lower.albedoB.rgb, upper.albedoA.rgb, upper.albedoB.rgb );
-			const solid = mix( max( lower.alphaA, lower.alphaB ), max( upper.alphaA, upper.alphaB ), rowBlend );
-
-			return vec4( color, mix( coverage, solid, 0.5 ) );
-
-		}
-
-		return mixViews( lower.valueA, lower.valueB, upper.valueA, upper.valueB );
 
 	}
 

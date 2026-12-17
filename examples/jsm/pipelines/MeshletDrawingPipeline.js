@@ -201,7 +201,8 @@ const swizzle = ( node, itemSize ) => itemSize === 1 ? node.x : itemSize === 2 ?
 
 /**
  * Returns the crossfade state of a work item, the value of `lodTransitionState` for the materials: the coverage of
- * the coarser representation is stored in the transition bits, the finer one fades out. A coverage of zero is drawn alone.
+ * the coarser representation is stored in the transition bits, the finer one fades out. A coverage of zero is drawn
+ * alone.
  *
  * @private
  * @param {Node<uint>} transition - The packed transition of the work item.
@@ -218,13 +219,15 @@ const createTransitionState = ( transition, coarse ) => {
 };
 
 /**
- * Returns the screen-door dither mask of a crossfade, `lodDither()` of the given crossfade state.
+ * Returns the screen-door dither mask of a crossfade, `lodDither()` of its crossfade state: the coarser
+ * representation and the finer one draw complementary pixels.
  *
  * @private
- * @param {Node<float>} state - The crossfade state.
+ * @param {Node<uint>} transition - The packed transition of the work item.
+ * @param {Node<bool>} coarse - Whether the coarser representation is drawn.
  * @return {Node<bool>} Whether the pixel is drawn.
  */
-const createDitherMask = ( state ) => overrideNodes( [[ lodTransitionState, state ]], lodDither() );
+const createDitherMask = ( transition, coarse ) => overrideNodes( [[ lodTransitionState, createTransitionState( transition, coarse ) ]], lodDither() );
 
 /**
  * Returns the dither mask of a crossfade of the given progress, the same mask as the levels of LOD objects drawn
@@ -239,7 +242,7 @@ const createTransitionMask = ( amount, coarse ) => {
 
 	const coverage = select( amount.greaterThan( 0 ), clamp( uint( ceil( amount.mul( TRANSITION_MASK ) ) ), uint( 1 ), uint( TRANSITION_MASK ) ), uint( 0 ) );
 
-	return createDitherMask( createTransitionState( coverage.shiftLeft( COVERAGE_SHIFT ), coarse ) );
+	return createDitherMask( coverage.shiftLeft( COVERAGE_SHIFT ), coarse );
 
 };
 
@@ -1100,6 +1103,7 @@ class MeshletCulling {
 		];
 
 		if ( instanceMvp !== null ) this.bufferNodes.push( [ instanceMvp, 'mvpAttribute' ] );
+
 		if ( clusterVisibility !== null ) this.bufferNodes.push( [ clusterVisibility, 'visibilityAttribute' ] );
 
 		// the view
@@ -4915,8 +4919,9 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 	 * @param {boolean} [parameters.occlusionCulling=true] - Whether the clusters hidden by other clusters should be culled.
 	 * @param {boolean} [parameters.depthPrepass=false] - Whether the depth of the clusters should be drawn before their material.
 	 * @param {number} [parameters.impostorTransition=0.25] - The fraction of the screen radius of impostors above it over which objects crossfade with their impostor.
+	 * @param {boolean} [parameters.dag=false] - Whether the levels of detail of the geometries are a DAG of meshlet groups, so each region selects its own level.
 	 */
-	constructor( { lodThreshold = 1, lodTransition = 0, transitionScreenRadius = 0, shadowLodThreshold = 1, minScreenRadius = 0, coarseScreenRadius = 0, debug = false, occlusionCulling = true, depthPrepass = false, impostorTransition = 0.25, clusterHierarchy = false } = {} ) {
+	constructor( { lodThreshold = 1, lodTransition = 0, transitionScreenRadius = 0, shadowLodThreshold = 1, minScreenRadius = 0, coarseScreenRadius = 0, debug = false, occlusionCulling = true, depthPrepass = false, impostorTransition = 0.25, dag = false } = {} ) {
 
 		super();
 
@@ -4938,13 +4943,13 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 		this.lodThreshold = lodThreshold;
 
 		/**
-		 * Whether the levels of detail of the geometries are a hierarchy of clusters, so the regions of a large geometry
+		 * Whether the levels of detail of the geometries are a DAG of meshlet groups, so the regions of a large geometry
 		 * select their own level. Set before the geometries are processed.
 		 *
 		 * @type {boolean}
 		 * @default false
 		 */
-		this.clusterHierarchy = clusterHierarchy;
+		this.dag = dag;
 
 		/**
 		 * The fraction of `lodThreshold` over which adjacent levels of detail crossfade with a complementary
@@ -5007,7 +5012,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 		/**
 		 * The clusters and triangles drawn by the GPU-driven pipeline in the main view, read from the counters of the
-		 * culling without waiting for the GPU. The values are updated every interval of frames, the triangles include the degenerate triangles which pad the clusters.
+		 * culling without waiting for the GPU. The values are updated once the last read is done, the triangles include the degenerate triangles which pad the clusters.
 		 * `transitionClusters` are the clusters of the dithered crossfades between levels of detail, included in `clusters`.
 		 * `impostors` are the camera-facing quads of the impostors drawn instead of the clusters of their objects.
 		 * `lodBias` is the factor of `lodThreshold` while the visible clusters exceed the largest buffers of the culling.
@@ -7128,10 +7133,6 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			const batch = entry.batch;
 
-			// the resolve of the visibility buffer draws one box per object
-
-			if ( batch.resolveMesh !== undefined ) batch.resolveMesh.count = entry.count;
-
 			// the dither queues are drawn while levels of detail or levels of LOD objects can crossfade
 
 			const dither = this.lodTransition > 0 || entry.levelTransition === true;
@@ -8037,7 +8038,7 @@ class MeshletDrawingPipeline extends StandardDrawingPipeline {
 
 			this._pendingGeometry = this._gpuProjectionId;
 
-			clusters = createMeshlets( geometry, group, { hierarchy: this.clusterHierarchy } );
+			clusters = createMeshlets( geometry, group, { hierarchy: this.dag } );
 
 			cache.set( key, clusters );
 

@@ -214,8 +214,8 @@
 				document.body.appendChild( renderer.domElement );
 
 				pipelines = {
-					'Visibility Buffer': new VisibilityBufferDrawingPipeline( { clusterHierarchy: options[ 'Cluster Hierarchy' ] } ),
-					'Meshlet': new MeshletDrawingPipeline( { clusterHierarchy: options[ 'Cluster Hierarchy' ] } )
+					'Visibility Buffer': new VisibilityBufferDrawingPipeline( { dag: options[ 'Cluster Hierarchy' ] } ),
+					'Meshlet': new MeshletDrawingPipeline( { dag: options[ 'Cluster Hierarchy' ] } )
 				};
 
 				standardPipeline = renderer.drawingPipeline;
@@ -267,7 +267,7 @@
 
 				} );
 
-				if ( 'clusterHierarchy' in pipelines.Meshlet === false ) clusterHierarchy.hide();
+				if ( 'dag' in pipelines.Meshlet === false ) clusterHierarchy.hide();
 
 
 				const rasterSize = gui.add( options, 'Software Raster Size', 0, 64, 1 ).onChange( updatePipelines );
@@ -480,7 +480,7 @@
 
 				const pipeline = options.Pipeline === 'Visibility Buffer' ? 'VB ' + rasterizer + ( rasterizer === 'software raster' ? ' ' + options[ 'Software Raster Size' ] + 'px' : '' ) : options.Pipeline;
 
-				return `${ pipeline } | ${ options[ 'Triangles per Object' ] } x ${ options.Objects } | dist ${ options[ 'Camera Distance' ] } | lod ${ options[ 'LOD Threshold' ] } | ${ options.Material }${ options[ 'Position Node' ] ? ' | position node' : '' }${ options[ 'Triangle Culling' ] || 'triangleCulling' in pipelines.Meshlet === false ? '' : ' | no tri cull' }${ options[ 'Occlusion Culling' ] ? ' | occlusion' : '' }${ options[ 'Cluster Hierarchy' ] && 'clusterHierarchy' in pipelines.Meshlet ? ' | hierarchy' : '' }${ options.Debug ? ' | debug' : '' } | pr ${ options[ 'Pixel Ratio' ] }`;
+				return `${ pipeline } | ${ options[ 'Triangles per Object' ] } x ${ options.Objects } | dist ${ options[ 'Camera Distance' ] } | lod ${ options[ 'LOD Threshold' ] } | ${ options.Material }${ options[ 'Position Node' ] ? ' | position node' : '' }${ options[ 'Triangle Culling' ] || 'triangleCulling' in pipelines.Meshlet === false ? '' : ' | no tri cull' }${ options[ 'Occlusion Culling' ] ? ' | occlusion' : '' }${ options[ 'Cluster Hierarchy' ] && 'dag' in pipelines.Meshlet ? ' | hierarchy' : '' }${ options.Debug ? ' | debug' : '' } | pr ${ options[ 'Pixel Ratio' ] }`;
 
 			}
 
