@@ -1,0 +1,1656 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<title>three.js webgpu - tropical island</title>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
+		<meta property="og:title" content="three.js webgpu - tropical island">
+		<meta property="og:type" content="website">
+		<meta property="og:url" content="https://threejs.org/examples/webgpu_tropical_island.html">
+		<meta property="og:image" content="https://threejs.org/examples/screenshots/webgpu_tropical_island.jpg">
+		<link type="text/css" rel="stylesheet" href="example.css">
+	</head>
+	<body>
+
+		<div id="info">
+			<a href="https://threejs.org/" target="_blank" rel="noopener" class="logo-link"></a>
+
+			<div class="title-wrapper">
+				<a href="https://threejs.org/" target="_blank" rel="noopener">three.js</a><span>Tropical Island</span>
+			</div>
+
+			<small>
+				Physically based atmosphere (Hillaire 2020) and night sky (Jensen et al. 2001) with the adaptation of the eye (Krawczyk et al. 2005), volumetric clouds (Schneider 2015), FFT ocean (Tessendorf 2001, Bruneton et al. 2010), coral sand and weather, from clear skies to storms.<br/>
+				<b>C to get in or out of the car</b>: W/S drive and brake, A/D steer, Space handbrake, R to set it upright, P to drive by itself ( sand to sea and back ), L to log the view, M to play the movie, drag to orbit the camera, wheel to zoom.<br/>Click to look around, WASD to move, Q/E down and up, Shift to go faster, mouse wheel to change the speed.
+			</small>
+		</div>
+
+		<script type="importmap">
+			{
+				"imports": {
+					"three": "../build/three.webgpu.js",
+					"three/webgpu": "../build/three.webgpu.js",
+					"three/tsl": "../build/three.tsl.js",
+					"three/addons/": "./jsm/"
+				}
+			}
+		</script>
+
+		<script type="module">
+
+			import * as THREE from 'three/webgpu';
+			import {
+				Fn, If, Loop, abs, attribute, builtinAOContext, cameraPosition, cameraProjectionMatrix, cameraViewMatrix, clamp, convertToTexture, cross, diffuseColor, dot, exp, float, floor, fract, fwidth, hash,
+				instanceIndex, length, log2, luminance, max, mix, mod, mrt, mx_fractal_noise_float, mx_noise_float, normalView, normalWorld, normalize, pass, positionGeometry, positionWorld, pow, reflect,
+				renderOutput, sample, saturation, screenUV, sin, smoothstep, step, texture, textureStore, transformNormalToView, uniform, uvec2, varyingProperty, vec2, vec3, vec4
+			} from 'three/tsl';
+			import { autoExposure } from 'three/addons/tsl/display/AutoExposureNode.js';
+			import { bloom } from 'three/addons/tsl/display/BloomNode.js';
+			import { Retro } from './_scratch/Retro.js';
+			import { Movie } from './_scratch/Movie.js';
+			import { ssao } from 'three/addons/tsl/display/SSAONode.js';
+			import { ssgi } from 'three/addons/tsl/display/SSGINode.js';
+			import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
+
+			import { Inspector } from 'three/addons/inspector/Inspector.js';
+			import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+			import { Atmosphere } from 'three/addons/objects/Atmosphere.js';
+			import { Clouds } from 'three/addons/objects/Clouds.js';
+			import { OceanMesh } from 'three/addons/objects/OceanMesh.js';
+			import { Car, CarLamps } from './_scratch/Car.js';
+			import { Trails } from './_scratch/Trails.js';
+			import { Spray } from './_scratch/Spray.js';
+			import { ClusteredLighting } from 'three/addons/lighting/ClusteredLighting.js';
+
+			const TERRAIN_SIZE = 3200; // m
+			const HEIGHTMAP_SIZE = 1024;
+			const TERRAIN_SEGMENTS = 1023;
+			const SAND_SIZE = 1024; // texels of the sand texture
+			const SAND_TILE = 3; // metres per repeat
+			const BANK_DEPTH = - 4.5; // m, the bank far from the island
+			const SAND_RELIEF = 0.012; // metres, height range of the grains and ripples
+
+			// the weather ( after Horizon Drive ): the clouds, the air below them, the rain and the sea
+			const WEATHER = {
+				clear: { coverage: 0.18, cloudType: 0.95, flatness: 0, density: 1, erosion: 0.5, extinction: 0.058, bottom: 650, top: 1750, cirrus: 0.6, cirrocumulus: 0.14, turbidity: 1, visibility: 30, rain: 0, lightning: 0, windSpeed: 1.3 },
+				cumulus: { coverage: 0.42, cloudType: 0.75, flatness: 0.1, density: 1.1, erosion: 0.45, extinction: 0.056, bottom: 600, top: 2300, cirrus: 0.15, cirrocumulus: 0, turbidity: 1.3, visibility: 25, rain: 0, lightning: 0, windSpeed: 9 },
+				overcast: { coverage: 1, cloudType: 0.24, flatness: 0.72, density: 1.2, erosion: 0.28, extinction: 0.05, bottom: 700, top: 1650, cirrus: 0, cirrocumulus: 0, turbidity: 1.5, visibility: 20, rain: 0, lightning: 0, windSpeed: 10 },
+				rain: { coverage: 1, cloudType: 0.34, flatness: 0.55, density: 1.3, erosion: 0.36, extinction: 0.045, bottom: 500, top: 1900, cirrus: 0, cirrocumulus: 0, turbidity: 2.2, visibility: 10, rain: 0.6, lightning: 0, windSpeed: 12 },
+				storm: { coverage: 1, cloudType: 0.62, flatness: 0.2, density: 1.4, erosion: 0.5, extinction: 0.062, bottom: 450, top: 3500, cirrus: 0, cirrocumulus: 0, turbidity: 2.6, visibility: 3.3, rain: 1, lightning: 1, windSpeed: 16 }
+			};
+			const WEATHER_TRANSITION = 8; // seconds
+			const WIND_ALOFT = 100 ** 0.11;
+
+			// the sky of an atoll of the South Pacific in late October
+			const LATITUDE = THREE.MathUtils.degToRad( - 17 );
+			const SUN_LONGITUDE = THREE.MathUtils.degToRad( 210 ); // on the ecliptic
+			const OBLIQUITY = THREE.MathUtils.degToRad( 23.44 );
+			const NORTH = THREE.MathUtils.degToRad( 299 ); // azimuth of the north in the scene
+			const SYNODIC_MONTH = 29.53; // days
+			const SUN_LUX = 1.27e5; // illuminance of the sun above the atmosphere
+
+			// illuminance of the ground ( log10 lux ) by the sun and the sky, by the elevation of the sun:
+			// measured from this atmosphere ( the sky-view table integrated over the hemisphere )
+			const DAYLIGHT = [
+				[ - 15, - 5.3 ], [ - 12, - 2.35 ], [ - 10, - 1.34 ], [ - 8, 0.03 ], [ - 6, 0.84 ], [ - 5, 1.44 ], [ - 4, 1.87 ], [ - 3, 2.22 ], [ - 2, 2.52 ],
+				[ - 1, 2.81 ], [ 0, 3.03 ], [ 2, 3.4 ], [ 5, 3.81 ], [ 10, 4.18 ], [ 20, 4.55 ], [ 30, 4.75 ], [ 50, 4.95 ], [ 90, 5.08 ]
+			];
+			const NIGHT_LUX = 8e-4; // the glow of the night sky and the stars
+			const DAY_LUX = 4e4; // the light the pre-exposure is set for
+			const ADAPTATION = 0.8; // the pre-exposure makes up for this much of the darkness ( in log units )
+
+			let camera, scene, renderer, renderPipeline, controls, timer;
+			let car = null, trails = null, spray = null;
+			let movie = null, moonLag = null, weatherTransition = 8, cloudTime = 1;
+			const _moonTurn = new THREE.Matrix3(); // about the pole, by the hours the moon is behind the sun
+			let atmosphere, clouds, ocean, sunLight, flashLight, rain, lightning, pmremGenerator, environment;
+
+			const parameters = {
+				weather: 'clear',
+				time: 16.25, // hours, local solar time
+				moonAge: 14.77, // days since the new moon: full
+				toneMapping: 'Neutral',
+				windDirection: 200
+			};
+
+			// the color grading ( see colorGrading() )
+			const GRADE_CONTRAST = 1.1;
+			const GRADE_SATURATION = 1.2;
+			const GRADE_GAMMA = 0.85; // of the midtones, below 1 brighter ( not the blacks )
+			const GRADE_SHADOWS = [ 0.95, 1.0, 1.05 ]; // tints of luminance 1
+			const GRADE_HIGHLIGHTS = [ 1.04, 1.0, 0.93 ];
+
+			const TONE_MAPPING = {
+				None: THREE.NoToneMapping,
+				Linear: THREE.LinearToneMapping,
+				Reinhard: THREE.ReinhardToneMapping,
+				Cineon: THREE.CineonToneMapping,
+				ACESFilmic: THREE.ACESFilmicToneMapping,
+				AgX: THREE.AgXToneMapping,
+				Neutral: THREE.NeutralToneMapping
+			};
+
+			// the current weather, and the transition toward a preset
+			const weather = { ...WEATHER.clear };
+			let weatherFrom = null, weatherTo = null, weatherProgress = 1;
+			let seaWindSpeed = weather.windSpeed, turbidity = weather.turbidity, environmentAge = 0;
+
+			// the sliders of the weather follow a transition; moving one ends it
+			const weatherControllers = [];
+			let syncAge = 0;
+
+			// how soaked the sand is by the rain, 0..1
+			const soaked = uniform( 0 );
+
+			// the key light: the sun, or the moon at night
+			const lightDirection = new THREE.Vector3();
+			const lightDirectionUniform = uniform( lightDirection );
+			const lightColor = uniform( new THREE.Color() );
+
+			// the illuminances carry a pre-exposure, which keeps the light of a moonless night in the range
+			// of half floats; the eye adapts to what it sees after the render ( the auto exposure )
+			let preExposure = 1;
+			const luminanceScale = uniform( SUN_LUX ); // cd/m² per unit of rendered radiance
+
+			let needsEnvironment = true;
+
+			// free flight
+			const keys = new Set();
+			let flySpeed = 6; // m/s
+
+			init();
+
+			async function init() {
+
+				renderer = new THREE.WebGPURenderer( { antialias: true, reversedDepthBuffer: true } );
+				renderer.setPixelRatio( window.devicePixelRatio );
+				renderer.setSize( window.innerWidth, window.innerHeight );
+				renderer.toneMapping = TONE_MAPPING[ parameters.toneMapping ];
+				renderer.inspector = new Inspector();
+				renderer.shadowMap.enabled = true;
+				renderer.shadowMap.type = THREE.PCFShadowMap;
+				renderer.lighting = new ClusteredLighting(); // the lamps of the car: point and spot lights, in clusters
+				document.body.appendChild( renderer.domElement );
+
+				await renderer.init();
+
+				timer = new THREE.Timer();
+				timer.connect( document );
+
+				scene = new THREE.Scene();
+
+				camera = new THREE.PerspectiveCamera( 55, window.innerWidth / window.innerHeight, 0.1, 60000 );
+				camera.position.set( 556, 2.2, 5 );
+				camera.lookAt( 600, 0.5, 60 );
+
+				controls = new PointerLockControls( camera, renderer.domElement );
+				renderer.domElement.addEventListener( 'click', () => {
+
+					if ( car === null || car.driving === false ) controls.lock();
+
+				} );
+				renderer.domElement.addEventListener( 'wheel', ( event ) => {
+
+					flySpeed = THREE.MathUtils.clamp( flySpeed * Math.pow( 1.15, - Math.sign( event.deltaY ) ), 0.5, 500 );
+
+				}, { passive: true } );
+				window.addEventListener( 'keydown', ( event ) => keys.add( event.code ) );
+				window.addEventListener( 'keyup', ( event ) => keys.delete( event.code ) );
+				window.addEventListener( 'blur', () => keys.clear() );
+
+				// atmosphere: the sky, the aerial perspective of every material and the sunlight
+
+				atmosphere = new Atmosphere();
+
+				// clouds: the sky behind them, and the shadows they cast
+
+				clouds = new Clouds( atmosphere, { coverage: weather.coverage } );
+				clouds.drift.value.set( 9000, - 3000 ); // a sunny beach to start with
+
+				scene.backgroundNode = clouds.skyNode;
+				scene.fogNode = clouds.aerialPerspectiveNode;
+
+				pmremGenerator = new THREE.PMREMGenerator( renderer );
+
+				// the island: a heightmap baked once on the GPU
+
+				const heightmap = new THREE.StorageTexture( HEIGHTMAP_SIZE, HEIGHTMAP_SIZE );
+				heightmap.type = THREE.HalfFloatType;
+				heightmap.magFilter = heightmap.minFilter = THREE.LinearFilter;
+				heightmap.generateMipmaps = false;
+
+				renderer.compute( createIslandCompute( heightmap ) );
+
+				const heightmapNode = texture( heightmap );
+				const heightAt = ( xz ) => heightmapNode.sample( xz.div( TERRAIN_SIZE ).add( 0.5 ) ).level( 0 ).r;
+				const seagrassAt = ( xz ) => heightmapNode.sample( xz.div( TERRAIN_SIZE ).add( 0.5 ) ).level( 0 ).g;
+
+				// ocean
+
+				ocean = new OceanMesh( {
+					windSpeed: weather.windSpeed,
+					windDirection: THREE.MathUtils.degToRad( parameters.windDirection ),
+					skyColor: ( direction, spread ) => clouds.skyColor( direction, false, spread ),
+					sunVisibility: ( position ) => clouds.shadowNode( position ),
+					seabedHeight: heightAt
+				} );
+
+				// clear oceanic water ( Morel 1974; Morel and Maritorena 2001, about 0.05 mg/m³ of chlorophyll ):
+				// the particles add a little absorption, and scatter mostly forward, so that only about
+				// 1.5% of what they scatter comes back up ( the model of the ocean scatters the same both ways )
+				ocean.absorption.value.set( 0.35, 0.062, 0.016 );
+				ocean.scattering.value.set( 0.00093, 0.0019, 0.0045 ).addScalar( 0.04 * 0.015 * 2 );
+				// the wide bank takes the energy of the swell: low bores on the beach
+				ocean.swash.value.x = 0.15;
+				ocean.screenSpaceReflections.value = 1;
+
+				trails = new Trails( renderer );
+				ocean.foamNode = ( xz ) => trails.wakeAt( xz );
+
+				scene.add( ocean );
+
+				// the sun, its light carrying the shadows of the clouds, the caustics and the absorption of the water to the sea floor
+
+				sunLight = new THREE.DirectionalLight();
+				sunLight.colorNode = lightColor.mul( clouds.shadowNode( positionWorld ) ).mul( ocean.sunlightNode( positionWorld ) );
+				scene.add( sunLight, sunLight.target );
+
+				// the light of a lightning flash, from the clouds all around
+				flashLight = new THREE.HemisphereLight( 0xc8d2ff, 0x505868, 0 );
+				scene.add( flashLight );
+
+				// rain and lightning
+
+				rain = createRain();
+				scene.add( rain.mesh );
+
+				lightning = createLightning();
+				scene.add( lightning.mesh );
+
+				// terrain
+
+				const terrain = createTerrain( heightAt, seagrassAt );
+				scene.add( terrain );
+				terrain.traverse( ( o ) => o.receiveShadow = true );
+
+				// the water and the sand the car throws up
+				const lamps = new CarLamps(); // the light of the lamps of the car on the spray and the dust
+				spray = new Spray( renderer, {
+					sunColor: lightColor,
+					sunDirection: lightDirectionUniform,
+					skyIrradiance: clouds.skyColor( vec3( 0, 1, 0 ), false, float( Math.PI / 2 ) ).mul( Math.PI ),
+					shadow: ( position ) => clouds.shadowNode( position ),
+					lamps: ( position, toEye, phase ) => lamps.irradianceAt( position, toEye, phase )
+				}, { puffs: new URLSearchParams( location.search ).get( 'puffs' ) || 'soft' } ); // ?puffs=billows: the puffs of before
+				scene.add( spray.object );
+
+				// the car ( C gets in and out )
+				Car.create( renderer, scene, { heightmap, resolution: HEIGHTMAP_SIZE, size: TERRAIN_SIZE, outside: BANK_DEPTH }, { light: sunLight, lightDirection, trails, lightScale: () => 1 / luminanceScale.value, spray, lamps, ocean } ).then( ( c ) => {
+
+					car = c;
+					console.log( 'car ready' );
+					if ( ! new URLSearchParams( location.search ).has( 'fly' ) ) car.toggle( camera ); // starts in the car ( ?fly to start out of it )
+					const look = new URLSearchParams( location.search ).get( 'look' ); // for tests: x,y,z of the camera, around the car
+					if ( look ) { const c = look.split( ',' ).map( Number ); controls.enabled = false; car.lookFrom = new THREE.Vector3( ...c ); }
+					if ( new URLSearchParams( location.search ).has( 'log' ) ) setInterval( () => { const u = new THREE.Vector3( 0, 1, 0 ).applyQuaternion( car.quaternion ); console.log( 'car', ( car.speed * 3.6 ).toFixed( 1 ), 'km/h', car.position.toArray().map( ( v ) => v.toFixed( 1 ) ).join( ',' ), 'up', u.y.toFixed( 3 ), 'loads', car.wheels.map( ( w ) => ( w.load / 1000 ).toFixed( 1 ) ).join( ',' ) ); }, 1000 );
+					const held = new URLSearchParams( location.search ).get( 'keys' ); // for tests
+					if ( held ) setTimeout( () => held.split( ',' ).forEach( ( k ) => keys.add( k ) ), 1000 );
+					const q = new URLSearchParams( location.search ); // for tests: the time of day, the place and heading of the car
+					if ( q.has( 'time' ) ) { parameters.time = Number( q.get( 'time' ) ); updateSun(); }
+					if ( q.has( 'ssao' ) || q.has( 'ssgi' ) ) { screenSpace.ssao = q.has( 'ssao' ); screenSpace.ssgi = q.has( 'ssgi' ); updateScreenSpace(); }
+					if ( q.has( 'freeze' ) ) setTimeout( () => renderer.setAnimationLoop( null ), 1000 + Number( q.get( 'freeze' ) ) * 1000 ); // for tests: stops that long after the keys
+					if ( q.has( 'aoview' ) ) { renderPipeline.outputNode = vec4( vec3( aoPass.getTextureNode().sample( screenUV ).r ), 1 ); renderPipeline.outputColorTransform = false; renderPipeline.needsUpdate = true; }
+					if ( q.has( 'giview' ) ) { renderPipeline.outputNode = vec4( giPass.getGINode().rgb, 1 ); renderPipeline.outputColorTransform = false; renderPipeline.needsUpdate = true; }
+					if ( q.has( 'blur' ) ) ocean.refractionBlur.value = Number( q.get( 'blur' ) );
+					if ( q.has( 'js' ) ) eval( q.get( 'js' ) ); // for tests
+					if ( q.has( 'at' ) ) { const a = q.get( 'at' ).split( ',' ).map( Number ); car.place( new THREE.Vector3( a[ 0 ], 0, a[ 1 ] ), a[ 2 ] || 0 ); }
+					if ( q.has( 'auto' ) ) setTimeout( () => car.setAutopilot( true ), 500 ); // for tests: drives by itself
+					if ( q.has( 'weather' ) ) { parameters.weather = q.get( 'weather' ); setWeather( parameters.weather ); }
+
+					const folderCar = gui.addFolder( 'Car' );
+					folderCar.add( { get autopilot() { return car.autopilot !== null; }, set autopilot( on ) { if ( on && car.driving === false ) car.toggle( camera ); car.setAutopilot( on ); } }, 'autopilot' ).name( 'drive by itself (P)' ).listen();
+					folderCar.add( car, 'autopilotSpeed', 2, 25, 0.5 ).name( 'autopilot speed (m/s)' );
+
+					movie = new Movie( {
+						car, camera,
+						presets: WEATHER,
+						getTime: () => parameters.time,
+						setTime: ( hour ) => {
+
+							parameters.time = hour;
+							updateSun();
+
+						},
+						setWeather,
+						setCloudTime: ( scale ) => cloudTime = scale,
+						setMoonLag: ( hours ) => {
+
+							moonLag = hours;
+							updateSun();
+
+						}
+					} );
+
+					const folderMovie = gui.addFolder( 'Movie' );
+					folderMovie.add( { play: () => movie.toggle() }, 'play' ).name( 'play / stop (M)' );
+					folderMovie.add( movie, 'loop' ).name( 'repeat' );
+					folderMovie.add( movie, 'clock' ).name( 'take, hour' ).listen();
+					folderMovie.add( movie.scene.lapse, 'hoursPerSecond', 0.05, 2, 0.05 ).name( 'time lapse (h/s)' );
+					folderMovie.add( movie.scene, 'moonLag', 10, 14, 0.1 ).name( 'moon behind the sun (h)' ).onChange( ( hours ) => movie.playing && movie.api.setMoonLag( hours ) );
+					if ( q.has( 'movie' ) ) setTimeout( () => {
+
+						movie.loop = q.get( 'movie' ) === 'loop';
+						movie.play();
+
+					}, 500 );
+
+				} );
+				window.addEventListener( 'keydown', ( event ) => {
+
+					if ( event.code === 'KeyL' ) logView();
+
+					if ( event.code === 'KeyM' && movie !== null ) movie.toggle();
+
+					if ( event.code === 'KeyP' && car !== null ) {
+
+						if ( car.driving === false ) car.toggle( camera );
+						car.setAutopilot( car.autopilot === null );
+						controls.unlock();
+
+					}
+
+					if ( event.code === 'KeyC' && car !== null ) {
+
+						car.toggle( camera );
+						if ( car.driving ) controls.unlock(); // in the car the mouse is free: it orbits the camera
+
+					}
+
+				} );
+
+				// in the car, drag to orbit the camera about it, and the wheel to bring it nearer or further
+				let dragging = false;
+				renderer.domElement.addEventListener( 'pointerdown', () => dragging = true );
+				window.addEventListener( 'pointerup', () => dragging = false );
+				window.addEventListener( 'pointermove', ( event ) => {
+
+					if ( dragging && car !== null && car.driving ) car.orbit( event.movementX, event.movementY );
+
+				} );
+				renderer.domElement.addEventListener( 'wheel', ( event ) => {
+
+					if ( car !== null && car.driving ) car.zoom( event.deltaY );
+
+				}, { passive: true } );
+
+				// high islands far off, for the light on the distance: the haze, the shafts, the reflections
+				const mountains = createMountains();
+				scene.add( mountains );
+
+				// post-processing
+
+				renderPipeline = new THREE.RenderPipeline( renderer );
+
+				const scenePass = pass( scene, camera );
+
+				// the reflections of the scene on the sea, marched in screen space
+				const reflections = ocean.reflectionNode( scenePass, camera );
+				const sceneMRT = scenePass.getMRT();
+
+				// ambient occlusion in screen space ( off by default ): from a pass of the depth and the normals
+				// of the opaque scene before it, so that it shades the ambient light alone
+				const prePass = pass( scene, camera );
+				prePass.transparent = false;
+				prePass.setMRT( mrt( { output: vec4( normalView, 1 ) } ) );
+				const prePassNormal = sample( ( uv ) => prePass.getTextureNode().sample( uv ).xyz );
+				const aoPass = ssao( prePass.getTextureNode( 'depth' ), prePassNormal, camera );
+				aoPass.radius.value = 1; // m
+				aoPass.intensity.value = 2;
+
+				// global illumination in screen space ( off by default ): the light the scene bounces on what
+				// is diffuse; without the temporal filter, that a moving view would smear
+				const sceneNormal = sample( ( uv ) => scenePass.getTextureNode( 'normal' ).sample( uv ).xyz );
+				const giPass = ssgi( scenePass.getTextureNode( 'output' ), scenePass.getTextureNode( 'depth' ), sceneNormal, camera );
+				giPass.useTemporalFiltering = false;
+				giPass.sliceCount.value = 2;
+				giPass.stepCount.value = 8;
+				giPass.useScreenSpaceSampling.value = false; // a radius in metres: in pixels, the far ground would reach across the screen
+				giPass.radius.value = 4; // m
+
+				const screenSpace = { ssao: false, ssgi: false };
+
+				// the diffuse color in 8 bits: with the color, the normal and the reflection of the sea, a fourth
+				// output of 16-bit floats would reach the limit of 32 bytes a pixel of the targets of a pass
+				scenePass.getTexture( 'diffuseColor' ).type = THREE.UnsignedByteType;
+
+				const litScene = () => {
+
+					let color = scenePass.getTextureNode( 'output' );
+					if ( screenSpace.ssgi ) color = color.add( vec4( scenePass.getTextureNode( 'diffuseColor' ).rgb.mul( giPass.getGINode().rgb ), 0 ) );
+					return color.add( vec4( reflections, 0 ) );
+
+				};
+
+				const sceneColor = convertToTexture( litScene() );
+
+				const updateScreenSpace = () => {
+
+					scenePass.setMRT( screenSpace.ssgi ? sceneMRT.merge( mrt( { diffuseColor } ) ) : sceneMRT );
+					scenePass.contextNode = screenSpace.ssao ? builtinAOContext( aoPass.getTextureNode().sample( screenUV ).r ) : null;
+					scenePass.needsUpdate = true;
+					sceneColor.node = litScene();
+					renderPipeline.needsUpdate = true;
+
+				};
+
+				// the shafts of light the shadows of the clouds cut in the haze, a layer of their own over
+				// everything in view
+				const shafts = clouds.shaftsNode( scenePass.getTextureNode( 'depth' ), camera, sceneColor );
+				const PARTICLE_SCALE = new URLSearchParams( location.search ).has( 'pscale' ) ? Number( new URLSearchParams( location.search ).get( 'pscale' ) ) : 0.5; // for tests
+				spray.sceneDepth.value = scenePass.getTexture( 'depth' );
+				spray.particleScene.fogNode = scene.fogNode;
+				const particlePass = pass( spray.particleScene, camera );
+				particlePass.setResolutionScale( PARTICLE_SCALE );
+				const particleScale = uniform( PARTICLE_SCALE ); // for the composite
+				const drawParticles = particlePass.updateBefore.bind( particlePass );
+				const clearColor = new THREE.Color();
+				particlePass.updateBefore = ( frame ) => { // on nothing: clear to transparent
+
+					renderer.getClearColor( clearColor );
+					const clearAlpha = renderer.getClearAlpha();
+					renderer.setClearColor( 0x000000, 0 );
+					drawParticles( frame );
+					renderer.setClearColor( clearColor, clearAlpha );
+
+				};
+				const withParticles = spray.composite( sceneColor, particlePass.getTextureNode(), scenePass.getTextureNode( 'depth' ), particleScale );
+				const scenePassColor = convertToTexture( withParticles.add( vec4( shafts.rgb, 0 ) ) );
+
+				// the bloom spreads the light up to some fifty times the white of the display: the glare of
+				// a brighter source, as the moon at night, is much narrower than this blur
+				const bloomInput = scenePassColor.mul( float( 8 ).div( luminance( scenePassColor.rgb ).max( 8 ) ) );
+				const bloomPass = bloom( bloomInput, 0.12, 0.2, 2.5 );
+
+				// the eye adapts to the light of the scene, over time
+				const exposure = autoExposure( scenePassColor, luminanceScale );
+				exposure.compensation.value = - 1;
+
+				// the moon is seen with its seas, as an eye that looks at it adapts to it
+				atmosphere.exposureNode = exposure.exposureNode;
+
+				const moonTexture = new THREE.TextureLoader().load( 'textures/planets/moon_1024.jpg' );
+				moonTexture.colorSpace = THREE.SRGBColorSpace;
+				moonTexture.wrapS = THREE.RepeatWrapping;
+				atmosphere.moonTexture = moonTexture;
+
+				// more color in what the cones see, before the rods take it away
+				const retro = new Retro();
+				if ( new URLSearchParams( location.search ).has( 'noretro' ) ) retro.amount.value = 0; // for tests
+				window.viewSettings = { retro, particleScale }; // for logView()
+				const graded = saturation( retro.lens( scenePassColor.add( bloomPass ), bloomPass, exposure ), GRADE_SATURATION );
+				renderPipeline.outputNode = retro.grade( colorGrading( nightVision( graded ).mul( vec4( vec3( exposure ), 1 ) ) ) );
+				renderPipeline.outputColorTransform = false; // the tone mapping is part of the grading
+
+				// GUI
+
+				const gui = renderer.inspector.createParameters( 'Settings' );
+
+				const folderSky = gui.addFolder( 'Sky' );
+				folderSky.add( parameters, 'time', 0, 24, 0.01 ).onChange( updateSun );
+				folderSky.add( parameters, 'moonAge', 0, SYNODIC_MONTH, 0.1 ).name( 'moon age' ).onChange( updateSun );
+				folderSky.add( atmosphere.sunScale, 'value', 1, 10, 0.1 ).name( 'sun size' );
+				folderSky.add( atmosphere.moonScale, 'value', 1, 10, 0.1 ).name( 'moon size' );
+				folderSky.add( atmosphere.moonBrightness, 'value', 0.2, 10, 0.1 ).name( 'moon brightness' );
+				folderSky.add( atmosphere.moonGlow, 'value', 0, 0.05, 0.0005 ).name( 'moon glow' );
+				folderSky.add( atmosphere.moonGlowRadius, 'value', 0.005, 0.2, 0.001 ).name( 'moon glow size' );
+				folderSky.add( atmosphere.twinkle, 'value', 0, 2, 0.01 ).name( 'twinkle' );
+				folderSky.add( atmosphere.horizonScale, 'value', 1, 10, 0.1 ).name( 'horizon size' );
+				folderSky.add( mountains, 'visible' ).name( 'mountains' );
+
+				const folderEye = gui.addFolder( 'Eye' );
+				folderEye.add( parameters, 'toneMapping', Object.keys( TONE_MAPPING ) ).name( 'tone mapping' ).onChange( ( value ) => {
+
+					renderer.toneMapping = TONE_MAPPING[ value ];
+
+				} );
+				folderEye.add( exposure.compensation, 'value', - 4, 4, 0.1 ).name( 'compensation (EV)' );
+				folderEye.add( exposure.coneTime, 'value', 0, 2, 0.01 ).name( 'cones (s)' );
+				folderEye.add( exposure.rodTime, 'value', 0, 10, 0.01 ).name( 'rods (s)' );
+				// the darkest and the brightest pixels left out of the measure, in percent
+				const metering = { low: exposure.lowPercent.value * 100, high: exposure.highPercent.value * 100 };
+				folderEye.add( metering, 'low', 0, 99, 1 ).name( 'low percent' ).onChange( ( value ) => exposure.lowPercent.value = value / 100 );
+				folderEye.add( metering, 'high', 1, 200, 1 ).name( 'high percent' ).onChange( ( value ) => exposure.highPercent.value = value / 100 );
+				folderEye.add( exposure.glare, 'value', 0, 1, 0.01 ).name( 'glare' );
+				folderEye.add( exposure.centerWeight, 'value', 0, 0.95, 0.01 ).name( 'fixation' );
+
+				// a preset changes the weather over a few seconds; a slider takes over from it
+				const folderWeather = gui.addFolder( 'Weather' );
+				folderWeather.add( parameters, 'weather', Object.keys( WEATHER ) ).onChange( setWeather );
+
+				const addWeather = ( folder, key, min, max, step, name = key ) => {
+
+					const entry = { key, synced: null };
+
+					// the inspector reports changes later: a value other than the one set by the transition is the user's
+					entry.controller = folder.add( weather, key, min, max, step ).name( name ).onChange( ( value ) => {
+
+						if ( value !== entry.synced ) weatherProgress = 1;
+
+					} );
+
+					weatherControllers.push( entry );
+
+				};
+
+				addWeather( folderWeather, 'coverage', 0, 1, 0.01 );
+				addWeather( folderWeather, 'cloudType', 0, 1, 0.01, 'cumulus' );
+				addWeather( folderWeather, 'flatness', 0, 1, 0.01, 'stratus' );
+				addWeather( folderWeather, 'density', 0.3, 2, 0.01 );
+				addWeather( folderWeather, 'top', 1200, 6000, 10, 'cloud top' );
+				addWeather( folderWeather, 'cirrus', 0, 1, 0.01 );
+				addWeather( folderWeather, 'cirrocumulus', 0, 1, 0.01 );
+				addWeather( folderWeather, 'turbidity', 0.25, 5, 0.01 );
+				addWeather( folderWeather, 'visibility', 1, 100, 0.5, 'visibility (km)' );
+				folderWeather.add( clouds.shaftIntensity, 'value', 0, 2, 0.01 ).name( 'light shafts' );
+				folderWeather.add( clouds.shaftDistance, 'value', 100, 20000, 100 ).name( 'shaft distance' );
+				addWeather( folderWeather, 'rain', 0, 1, 0.01 );
+				addWeather( folderWeather, 'lightning', 0, 1, 0.01 );
+
+				const folderOcean = gui.addFolder( 'Ocean' );
+				addWeather( folderOcean, 'windSpeed', 1, 20, 0.1, 'wind speed' );
+				folderOcean.add( parameters, 'windDirection', 0, 360, 1 ).name( 'wind direction' ).onChange( updateWind );
+				folderOcean.add( ocean.waves.choppiness, 'value', 0, 1.5, 0.01 ).name( 'choppiness' );
+				folderOcean.add( ocean.waves, 'whitecaps', 0, 1, 0.01 );
+				folderOcean.add( ocean.swash.value, 'x', 0, 0.6, 0.01 ).name( 'swash' );
+				folderOcean.add( { ssr: true }, 'ssr' ).name( 'reflections (SSR)' ).onChange( ( value ) => ocean.screenSpaceReflections.value = value ? 1 : 0 );
+				folderOcean.add( ocean.refractionBlur, 'value', 0, 0.1, 0.001 ).name( 'underwater blur' );
+
+				const folderLighting = gui.addFolder( 'Screen space' );
+				folderLighting.add( screenSpace, 'ssao' ).name( 'ambient occlusion (SSAO)' ).onChange( updateScreenSpace );
+				folderLighting.add( aoPass.radius, 'value', 0.1, 4, 0.01 ).name( 'SSAO radius' );
+				folderLighting.add( aoPass.intensity, 'value', 0, 4, 0.01 ).name( 'SSAO intensity' );
+				folderLighting.add( screenSpace, 'ssgi' ).name( 'global illumination (SSGI)' ).onChange( updateScreenSpace );
+				folderLighting.add( giPass.radius, 'value', 0.5, 20, 0.1 ).name( 'SSGI radius' );
+				folderLighting.add( giPass.giIntensity, 'value', 0, 40, 0.1 ).name( 'SSGI intensity' );
+
+				const folderFilm = gui.addFolder( 'Film look' );
+				folderFilm.add( { on: retro.amount.value > 0 }, 'on' ).name( 'enabled' ).onChange( ( value ) => retro.amount.value = value ? 1 : 0 );
+				folderFilm.add( retro.aberration, 'value', 0, 0.03, 0.0005 ).name( 'chromatic aberration' );
+				folderFilm.add( retro.distortion, 'value', 0, 0.15, 0.005 ).name( 'distortion' );
+				folderFilm.add( retro.halation, 'value', 0, 1, 0.01 ).name( 'halation' );
+				folderFilm.add( retro.streak, 'value', 0, 2, 0.01 ).name( 'anamorphic streak' );
+				folderFilm.add( retro.vignette, 'value', 0, 1, 0.01 ).name( 'vignette' );
+				folderFilm.add( retro.fade, 'value', 0, 0.1, 0.001 ).name( 'faded blacks' );
+				folderFilm.add( retro.grain, 'value', 0, 0.1, 0.001 ).name( 'grain' );
+
+				const folderSpray = gui.addFolder( 'Spray and dust' );
+				folderSpray.add( spray.amount, 'dust', 0, 4, 0.05 ).name( 'dust amount' );
+				folderSpray.add( spray.dust.density, 'value', 0, 2, 0.01 ).name( 'dust density' );
+				folderSpray.add( spray.dust.rise, 'value', - 2, 3, 0.05 ).name( 'dust rise' );
+				folderSpray.add( spray.dust.turbulence, 'value', 0, 4, 0.05 ).name( 'dust turbulence' );
+				folderSpray.add( spray.dust.spread, 'value', 0, 3, 0.05 ).name( 'dust spread' );
+				folderSpray.add( spray.dust.scale, 'value', 0.3, 3, 0.05 ).name( 'dust puff size' );
+				folderSpray.add( spray.shadowing, 'value', 0, 1, 0.01 ).name( 'self shadowing' );
+				folderSpray.add( spray.lightDepth, 'value', 0, 1, 0.01 ).name( 'light depth (less: more light through)' );
+				folderSpray.add( spray.viewDepth, 'value', 0, 1, 0.01 ).name( 'view depth (less: more see-through)' );
+				folderSpray.add( spray.softness, 'value', 0, 1, 0.01 ).name( 'puff edge softness' );
+				folderSpray.add( spray.amount, 'sand', 0, 4, 0.05 ).name( 'sand grains amount' );
+				folderSpray.add( spray.amount, 'water', 0, 4, 0.05 ).name( 'water amount' );
+				folderSpray.add( spray.droplets.scale, 'value', 0.3, 4, 0.05 ).name( 'droplet size' );
+				folderSpray.add( spray.sheets.scale, 'value', 0.3, 4, 0.05 ).name( 'spray sheet size' );
+				folderSpray.add( spray.mist.density, 'value', 0, 6, 0.05 ).name( 'mist density' );
+				folderSpray.add( { scale: PARTICLE_SCALE }, 'scale', { full: 1, half: 0.5, quarter: 0.25 } ).name( 'smoke resolution' ).onChange( ( v ) => {
+
+					particlePass.setResolutionScale( v );
+					particleScale.value = v;
+
+				} );
+				folderSpray.close();
+
+				// the life of each kind of particle, and its opacity over it
+				const folderLife = gui.addFolder( 'Particle life and opacity' );
+				const lifeOf = ( name, system, longest ) => {
+
+					const f = folderLife.addFolder( name );
+					f.add( system.life.value, 'x', 0.05, longest, 0.05 ).name( 'life shortest (s)' );
+					f.add( system.life.value, 'y', 0.05, longest, 0.05 ).name( 'life longest (s)' );
+					f.add( system.opacityStart, 'value', 0, 1, 0.01 ).name( 'opacity at start' );
+					f.add( system.opacityPeak, 'value', 0, 1, 0.01 ).name( 'opacity at peak' );
+					f.add( system.opacityEnd, 'value', 0, 1, 0.01 ).name( 'opacity at end' );
+					f.add( system.fadeIn, 'value', 0.01, 1, 0.01 ).name( 'fade in until (of life)' );
+					f.add( system.fadeInCurve, 'value', 0.3, 5, 0.05 ).name( 'fade in curve' );
+					f.add( system.fadeOut, 'value', 0, 1, 0.01 ).name( 'fade out from (of life)' );
+					f.close();
+
+				};
+				lifeOf( 'dust', spray.dust, 12 );
+				lifeOf( 'mist', spray.mist, 6 );
+				lifeOf( 'water droplets', spray.droplets, 4 );
+				lifeOf( 'water sheets', spray.sheets, 4 );
+				lifeOf( 'sand grains', spray.grains, 4 );
+				lifeOf( 'sand sheets', spray.sandSheets, 4 );
+				folderLife.close();
+
+				const folderBloom = gui.addFolder( 'Bloom' );
+				folderBloom.add( bloomPass.strength, 'value', 0, 1, 0.01 ).name( 'strength' );
+
+				updateSun();
+
+				window.addEventListener( 'resize', onWindowResize );
+
+				renderer.setAnimationLoop( render );
+
+			}
+
+			/**
+			 * Places the sun, the moon and the stars for the time of day: the sky turns around the
+			 * celestial pole, the sun and the moon stay on the ecliptic, the moon some days ahead
+			 * of the sun. Then the pre-exposure, and the key light.
+			 */
+			function updateSun() {
+
+				// equatorial frame to the scene, at the local sidereal time
+				const hourAngle = ( parameters.time - 12 ) / 24 * Math.PI * 2;
+				const sun = ecliptic( SUN_LONGITUDE, _vector );
+				const sidereal = Math.atan2( sun.y, sun.x ) + hourAngle;
+
+				const sinLat = Math.sin( LATITUDE ), cosLat = Math.cos( LATITUDE );
+				const sinNorth = Math.sin( NORTH ), cosNorth = Math.cos( NORTH );
+
+				_horizon.set( // ( hour angle frame ) to east, north and up, then to the scene
+					- sinLat * sinNorth, cosNorth, cosLat * sinNorth,
+					cosLat, 0, sinLat,
+					- sinLat * cosNorth, - sinNorth, cosLat * cosNorth
+				);
+				_sidereal.set( Math.cos( sidereal ), Math.sin( sidereal ), 0, - Math.sin( sidereal ), Math.cos( sidereal ), 0, 0, 0, 1 );
+				const toScene = _horizon.multiply( _sidereal );
+
+				atmosphere.sunDirection.value.copy( ecliptic( SUN_LONGITUDE, _vector ).applyMatrix3( toScene ) );
+				atmosphere.moonDirection.value.copy( ecliptic( SUN_LONGITUDE + parameters.moonAge / SYNODIC_MONTH * Math.PI * 2, _vector ).applyMatrix3( toScene ) );
+				if ( moonLag !== null ) atmosphere.moonDirection.value.copy( ecliptic( SUN_LONGITUDE, _vector ).applyMatrix3( _moonTurn.makeRotation( moonLag / 24 * Math.PI * 2 ) ).applyMatrix3( toScene ) ); // the movie: where the sun is, hours on
+				atmosphere.starRotation.value.copy( toScene ).transpose();
+
+				atmosphere.mieScattering.value = 3.996e-3 * weather.turbidity;
+				atmosphere.mieAbsorption.value = 0.444e-3 * weather.turbidity;
+
+				// the pre-exposure follows the light of the ground, in part, to keep the night in range
+				atmosphere.sunIlluminance.value.setScalar( 1 );
+				const sunElevation = THREE.MathUtils.radToDeg( Math.asin( atmosphere.sunDirection.value.y ) );
+				const moonlight = atmosphere.getTransmittance( 0, atmosphere.moonDirection.value, _color ).multiply( atmosphere.getMoonIlluminance( _color2 ) );
+				const lux = 10 ** interpolate( DAYLIGHT, sunElevation ) + SUN_LUX * moonlight.g * Math.max( atmosphere.moonDirection.value.y, 0 ) * 1.15 + NIGHT_LUX;
+
+				preExposure = Math.max( 1, DAY_LUX / lux ) ** ADAPTATION;
+				atmosphere.sunIlluminance.value.setScalar( preExposure );
+				luminanceScale.value = SUN_LUX / preExposure;
+
+				// the light at sea level
+				atmosphere.getDirectLight( 0, lightDirection, lightColor.value );
+
+				ocean.sunDirection.value.copy( lightDirection );
+				ocean.sunColor.value.copy( lightColor.value );
+
+				sunLight.position.copy( lightDirection );
+				if ( car !== null ) sunLight.position.multiplyScalar( 40 ).add( sunLight.target.position ); // the car carries the light with it
+
+				// the sky lights the scene through an environment map, rendered when the sun moves
+				needsEnvironment = true;
+
+			}
+
+			const _vector = new THREE.Vector3(), _color = new THREE.Color(), _color2 = new THREE.Color();
+			const _horizon = new THREE.Matrix3(), _sidereal = new THREE.Matrix3();
+
+			// equatorial unit vector of a point of the ecliptic
+			function ecliptic( longitude, target ) {
+
+				return target.set( Math.cos( longitude ), Math.cos( OBLIQUITY ) * Math.sin( longitude ), Math.sin( OBLIQUITY ) * Math.sin( longitude ) );
+
+			}
+
+			function interpolate( table, x ) {
+
+				if ( x <= table[ 0 ][ 0 ] ) return table[ 0 ][ 1 ];
+
+				for ( let i = 1; i < table.length; i ++ ) {
+
+					const [ x1, y1 ] = table[ i ], [ x0, y0 ] = table[ i - 1 ];
+					if ( x <= x1 ) return y0 + ( y1 - y0 ) * ( x - x0 ) / ( x1 - x0 );
+
+				}
+
+				return table[ table.length - 1 ][ 1 ];
+
+			}
+
+			/**
+			 * Night vision ( Jensen et al. 2000, "Night Rendering" ): below a few cd/m² the rods
+			 * take over from the cones; they see no colour, and night scenes look blue. A pixel
+			 * moves toward its scotopic luminance ( Larson et al. 1997 ) and the chromaticity
+			 * ( 0.25, 0.25 ), as much as the rods see it.
+			 */
+			function nightVision( color ) {
+
+				return Fn( () => {
+
+					const rgb = color.rgb.max( 0 ).toVar();
+					const X = dot( rgb, vec3( 0.4124, 0.3576, 0.1805 ) ).max( 1e-9 ).toVar();
+					const Y = dot( rgb, vec3( 0.2126, 0.7152, 0.0722 ) ).max( 1e-9 ).toVar();
+					const Z = dot( rgb, vec3( 0.0193, 0.1192, 0.9505 ) ).toVar();
+
+					const V = Y.mul( Y.add( Z ).div( X ).add( 1 ).mul( 1.33 ).sub( 1.68 ) ).max( 0 );
+					const s = smoothstep( - 2, 0.6, log2( Y.mul( luminanceScale ) ).mul( Math.LOG10E / Math.LOG2E ) ).toVar();
+
+					const W = X.add( Y ).add( Z );
+					const x = mix( float( 0.25 ), X.div( W ), s ), y = mix( float( 0.25 ), Y.div( W ), s ).toVar();
+					const Y2 = mix( V.mul( 0.4468 ), Y, s ).toVar();
+					const X2 = x.mul( Y2 ).div( y ), Z2 = x.add( y ).oneMinus().mul( Y2 ).div( y );
+
+					return vec4(
+						X2.mul( 3.2406 ).sub( Y2.mul( 1.5372 ) ).sub( Z2.mul( 0.4986 ) ),
+						X2.mul( - 0.9689 ).add( Y2.mul( 1.8758 ) ).add( Z2.mul( 0.0415 ) ),
+						X2.mul( 0.0557 ).sub( Y2.mul( 0.2040 ) ).add( Z2.mul( 1.0570 ) ),
+						color.a
+					).max( 0 );
+
+				} )();
+
+			}
+
+			/**
+			 * The color grading, after the exposure ( the color is raised before the night vision ). In the
+			 * light of the scene: a little more contrast about the mid grey. Then the tone mapping, and in the image it gives a split toning ( cool
+			 * shadows, warm highlights, the luminance kept ) and brighter midtones.
+			 */
+			function colorGrading( color ) {
+
+				return Fn( () => {
+
+					const rgb = color.rgb.max( 0 ).div( 0.18 ).pow( GRADE_CONTRAST ).mul( 0.18 ).toVar();
+
+					const display = clamp( renderOutput( vec4( rgb, color.a ) ).rgb, 0, 1 ).toVar();
+
+					const toning = mix( vec3( ...GRADE_SHADOWS ), vec3( ...GRADE_HIGHLIGHTS ), smoothstep( 0, 1, luminance( display ) ) );
+					const toned = clamp( display.mul( toning ), 0, 1 ).toVar();
+
+					// the midtones brighter, the blacks of the night left alone
+					return vec4( mix( toned, toned.pow( GRADE_GAMMA ), smoothstep( 0.05, 0.3, toned ) ), color.a );
+
+				} )();
+
+			}
+
+			function updateEnvironment() {
+
+				// into the same target: a new one each time would stall the frame, as the hour changes on and on
+				environment = pmremGenerator.fromScene( clouds.getEnvironmentScene(), 0, 0.1, 100, { renderTarget: environment || null } );
+				scene.environment = environment.texture;
+
+				needsEnvironment = false;
+				environmentAge = 0;
+
+			}
+
+			function updateWind() {
+
+				seaWindSpeed = weather.windSpeed;
+				ocean.setSeaState( seaWindSpeed, THREE.MathUtils.degToRad( parameters.windDirection ) );
+
+			}
+
+			function setWeather( name, seconds = WEATHER_TRANSITION ) {
+
+				weatherFrom = { ...weather };
+				weatherTo = typeof name === 'string' ? WEATHER[ name ] : name;
+				weatherTransition = seconds;
+				weatherProgress = 0;
+
+			}
+
+			/**
+			 * Blends the weather toward its preset, and hands it to the clouds, the air, the sea,
+			 * the rain and the lightning.
+			 */
+			function updateWeather( delta ) {
+
+				if ( weatherProgress < 1 ) {
+
+					weatherProgress = Math.min( 1, weatherProgress + delta / weatherTransition );
+					const k = THREE.MathUtils.smootherstep( weatherProgress, 0, 1 );
+
+					for ( const key in weatherTo ) weather[ key ] = THREE.MathUtils.lerp( weatherFrom[ key ], weatherTo[ key ], k );
+
+					syncAge += delta;
+
+					if ( syncAge > 0.2 || weatherProgress === 1 ) {
+
+						// a control set writes its value back, rounded to its step: the weather keeps its own
+						for ( const entry of weatherControllers ) {
+
+							const value = weather[ entry.key ];
+							entry.synced = entry.controller.setValue( value ).getValue();
+							weather[ entry.key ] = value;
+
+						}
+
+						syncAge = 0;
+
+					}
+
+				}
+
+				clouds.coverage.value = weather.coverage;
+				clouds.cloudType.value = weather.cloudType;
+				clouds.flatness.value = weather.flatness;
+				clouds.density.value = weather.density;
+				clouds.erosion.value = weather.erosion;
+				clouds.extinction.value = weather.extinction;
+				clouds.bottom.value = weather.bottom;
+				clouds.top.value = Math.max( weather.top, weather.bottom + 400 );
+				clouds.cirrus.value.x = weather.cirrus;
+				clouds.cirrus.value.y = weather.cirrocumulus;
+				// the haze of the moist air below the clouds, from the visibility ( Koschmieder 1924: the
+				// distance at which a dark object fades to 2% of contrast ), and the rain on top of it
+				clouds.haze.value = 3.912 / ( weather.visibility * 1000 ) + weather.rain * 3e-4;
+				// the wind at the clouds, about a kilometre up: a power law of the height over the sea,
+				// ( 1000 / 10 )^0.11 times the wind at 10 m ( Hsu et al. 1994 ), from the same quarter
+				const direction = THREE.MathUtils.degToRad( parameters.windDirection );
+				clouds.wind.set( Math.sin( direction ), Math.cos( direction ) ).multiplyScalar( weather.windSpeed * WIND_ALOFT );
+
+				if ( Math.abs( weather.turbidity - turbidity ) > 1e-3 ) {
+
+					turbidity = weather.turbidity;
+					updateSun();
+
+				}
+
+				// the spectrum of the waves follows the wind in steps
+				if ( Math.abs( weather.windSpeed - seaWindSpeed ) > 0.25 || ( weatherProgress === 1 && weather.windSpeed !== seaWindSpeed ) ) updateWind();
+
+				// the rain soaks the sand in a few minutes, the sun dries it slowly
+				soaked.value = THREE.MathUtils.clamp( soaked.value + delta * ( weather.rain > 0.05 ? weather.rain / 60 : - 1 / 600 ), 0, 1 );
+
+				// the sky lights the scene: render the environment again as the weather changes
+				environmentAge += delta;
+				if ( weatherProgress < 1 && environmentAge > 0.5 ) needsEnvironment = true;
+
+			}
+
+			/**
+			 * Rain: drops in a box that wraps around the camera, each drawn as a quad stretched
+			 * along its velocity relative to the camera over the exposure, and at least a pixel
+			 * wide ( after Horizon Drive ).
+			 */
+			function createRain() {
+
+				const COUNT = 24000;
+				const BOX = new THREE.Vector3( 36, 20, 36 ); // metres
+				const FALL_SPEED = 8; // m/s, the terminal velocity of a 2 mm drop ( Gunn and Kinzer 1949 )
+				const SHUTTER = 0.012; // seconds
+
+				const offset = uniform( new THREE.Vector3() ); // where the drops have drifted, relative to the box, wrapped
+				const center = uniform( new THREE.Vector3() ); // the box, relative to the camera
+				const velocity = uniform( new THREE.Vector3() ); // of the drops, relative to the camera
+				const pixelAngle = uniform( 0.001 ); // radians
+
+				const geometry = new THREE.BufferGeometry();
+				geometry.setAttribute( 'position', new THREE.Float32BufferAttribute( [ - 1, 0, 0, 1, 0, 0, - 1, 1, 0, 1, 1, 0 ], 3 ) );
+				geometry.setIndex( [ 0, 1, 2, 2, 1, 3 ] );
+
+				const vShape = varyingProperty( 'vec2', 'vRainShape' );
+				const vAlpha = varyingProperty( 'float', 'vRainAlpha' );
+
+				const material = new THREE.NodeMaterial();
+				material.name = 'Rain';
+				material.transparent = true;
+				material.depthWrite = false;
+				material.fog = false;
+				material.lights = false;
+
+				material.vertexNode = Fn( () => {
+
+					const box = vec3( BOX );
+					const seed = vec3( hash( instanceIndex ), hash( instanceIndex.add( 7919 ) ), hash( instanceIndex.add( 104729 ) ) );
+					const r = hash( instanceIndex.add( 3571 ) ).toVar();
+
+					const relative = mod( seed.mul( box ).add( offset ), box ).sub( box.mul( 0.5 ) ).toVar();
+					const head = cameraPosition.add( center ).add( relative ).toVar();
+					const v = velocity.add( vec3( r.sub( 0.5 ), 0, fract( r.mul( 37 ) ).sub( 0.5 ) ).mul( 0.6 ) ).toVar();
+					const speed = max( length( v ), 0.1 );
+					const axis = v.div( speed ).toVar();
+					const tail = head.sub( axis.mul( speed.mul( SHUTTER ).mul( r.mul( 0.8 ).add( 0.6 ) ) ) );
+
+					const corner = attribute( 'position', 'vec3' );
+					const point = mix( tail, head, corner.y ).toVar();
+					const toCamera = cameraPosition.sub( point ).toVar();
+					const distance = length( toCamera ).toVar();
+					const side = normalize( cross( axis, toCamera ) );
+					const dropWidth = r.mul( 0.0015 ).add( 0.0015 ).toVar();
+					const width = max( dropWidth, distance.mul( pixelAngle ) ).toVar();
+
+					const edge = abs( relative ).div( box.mul( 0.5 ) );
+					const fade = smoothstep( 0.7, 1, max( edge.x, max( edge.y, edge.z ) ) ).oneMinus().mul( smoothstep( 0.3, 1.5, distance ) );
+
+					// a drop thinner than a pixel covers its share of the pixel
+					vAlpha.assign( fade.mul( dropWidth.div( width ) ).mul( r.mul( 0.4 ).add( 0.4 ) ) );
+					vShape.assign( corner.xy );
+
+					return cameraProjectionMatrix.mul( cameraViewMatrix ).mul( vec4( point.add( side.mul( corner.x ).mul( width ).mul( 0.5 ) ), 1 ) );
+
+				} )();
+
+				// the drops refract the sky around them, and the lightning
+				material.colorNode = clouds.skyColor( vec3( 0, 1, 0 ) ).add( clouds.skyColor( vec3( 0, 0.2, 1 ) ) ).add( clouds.skyColor( vec3( 0, 0.2, - 1 ) ) ).mul( 0.6 );
+				material.opacityNode = Fn( () => {
+
+					const across = vShape.x.mul( vShape.x ).oneMinus();
+					const along = smoothstep( 0, 0.75, vShape.y ).mul( smoothstep( 0.9, 1, vShape.y ).oneMinus() );
+					return vAlpha.mul( across ).mul( along ).min( 1 );
+
+				} )();
+
+				const mesh = new THREE.Mesh( geometry, material );
+				mesh.name = 'Rain';
+				mesh.frustumCulled = false;
+				mesh.renderOrder = 10;
+				mesh.visible = false;
+
+				const drift = new THREE.Vector3();
+				const fall = new THREE.Vector3();
+				const previous = new THREE.Vector3();
+				const cameraVelocity = new THREE.Vector3();
+				const forward = new THREE.Vector3();
+				const wrap = ( x, size ) => x - Math.floor( x / size ) * size;
+
+				function update( delta ) {
+
+					mesh.visible = weather.rain > 0.01;
+					mesh.count = Math.max( 1, Math.round( COUNT * Math.min( weather.rain * 1.15, 1 ) ) );
+
+					// the drops drift with the wind near the surface
+					const direction = THREE.MathUtils.degToRad( parameters.windDirection );
+					fall.set( Math.sin( direction ), 0, Math.cos( direction ) ).multiplyScalar( weather.windSpeed * 0.5 ).setY( - FALL_SPEED );
+					drift.addScaledVector( fall, delta );
+					drift.set( wrap( drift.x, BOX.x ), wrap( drift.y, BOX.y ), wrap( drift.z, BOX.z ) );
+
+					if ( delta > 0 ) cameraVelocity.subVectors( camera.position, previous ).divideScalar( delta );
+					if ( cameraVelocity.length() > 200 ) cameraVelocity.set( 0, 0, 0 ); // a jump, not a motion
+					previous.copy( camera.position );
+
+					// most of the box lies ahead of the camera
+					camera.getWorldDirection( forward ).setY( 0 ).normalize();
+					center.value.set( forward.x * BOX.x * 0.3, BOX.y * 0.15, forward.z * BOX.z * 0.3 );
+
+					const c = camera.position, o = center.value;
+					offset.value.set( wrap( drift.x - c.x - o.x, BOX.x ), wrap( drift.y - c.y - o.y, BOX.y ), wrap( drift.z - c.z - o.z, BOX.z ) );
+					velocity.value.subVectors( fall, cameraVelocity );
+					pixelAngle.value = 2 * Math.tan( THREE.MathUtils.degToRad( camera.fov ) / 2 ) / window.innerHeight;
+
+				}
+
+				return { mesh, update };
+
+			}
+
+			/**
+			 * Lightning: a few return strokes per strike flash in the clouds and light the scene,
+			 * and most strikes draw a forked channel down to the sea, by recursive midpoint
+			 * displacement, as ribbons facing the camera ( after Horizon Drive ).
+			 */
+			function createLightning() {
+
+				const MAX_SEGMENTS = 600;
+
+				const positions = new Float32Array( MAX_SEGMENTS * 6 * 3 );
+				const ribbons = new Float32Array( MAX_SEGMENTS * 6 * 2 ); // across ( -1..1 ), brightness
+
+				const geometry = new THREE.BufferGeometry();
+				geometry.setAttribute( 'position', new THREE.BufferAttribute( positions, 3 ).setUsage( THREE.DynamicDrawUsage ) );
+				geometry.setAttribute( 'ribbon', new THREE.BufferAttribute( ribbons, 2 ).setUsage( THREE.DynamicDrawUsage ) );
+				geometry.setDrawRange( 0, 0 );
+
+				const brightness = uniform( 0 );
+
+				const material = new THREE.NodeMaterial();
+				material.name = 'Lightning';
+				material.transparent = true;
+				material.blending = THREE.AdditiveBlending;
+				material.depthWrite = false;
+				material.side = THREE.DoubleSide;
+				material.fog = false;
+				material.lights = false;
+				material.colorNode = Fn( () => {
+
+					const ribbon = attribute( 'ribbon', 'vec2' );
+					const x = abs( ribbon.x );
+					const core = exp( x.mul( x ).mul( - 24 ) ).add( exp( x.mul( - 4 ) ).mul( 0.12 ) );
+					return vec3( 0.75, 0.8, 1 ).mul( brightness ).mul( ribbon.y ).mul( core );
+
+				} )();
+
+				const mesh = new THREE.Mesh( geometry, material );
+				mesh.name = 'Lightning';
+				mesh.frustumCulled = false;
+				mesh.visible = false;
+
+				const state = { next: 4, time: 1e3, strokes: [], peak: 1, bolt: false, transmittance: 1 };
+				const forward = new THREE.Vector3(), a = new THREE.Vector3(), b = new THREE.Vector3(), side = new THREE.Vector3(), toCamera = new THREE.Vector3();
+
+				function ribbon( segments, from, to, width, light ) {
+
+					if ( segments >= MAX_SEGMENTS ) return segments;
+
+					a.fromArray( from );
+					b.fromArray( to );
+					toCamera.subVectors( camera.position, a );
+					side.subVectors( b, a ).cross( toCamera ).normalize().multiplyScalar( width );
+
+					const corners = [[ a, - 1 ], [ a, 1 ], [ b, 1 ], [ a, - 1 ], [ b, 1 ], [ b, - 1 ]];
+
+					corners.forEach( ( [ point, across ], i ) => {
+
+						const k = segments * 6 + i;
+						positions[ k * 3 ] = point.x + side.x * across;
+						positions[ k * 3 + 1 ] = point.y + side.y * across;
+						positions[ k * 3 + 2 ] = point.z + side.z * across;
+						ribbons[ k * 2 ] = across;
+						ribbons[ k * 2 + 1 ] = light;
+
+					} );
+
+					return segments + 1;
+
+				}
+
+				// midpoint displacement of a polyline, sideways in the horizontal plane
+				function displace( start, end, iterations, roughness ) {
+
+					let points = [ start, end ];
+
+					for ( let i = 0; i < iterations; i ++ ) {
+
+						const next = [ points[ 0 ] ];
+
+						for ( let j = 1; j < points.length; j ++ ) {
+
+							const p = points[ j - 1 ], q = points[ j ];
+							const length = Math.hypot( q[ 0 ] - p[ 0 ], q[ 1 ] - p[ 1 ], q[ 2 ] - p[ 2 ] );
+							next.push( [
+								( p[ 0 ] + q[ 0 ] ) / 2 + ( Math.random() - 0.5 ) * length * roughness,
+								( p[ 1 ] + q[ 1 ] ) / 2 + ( Math.random() - 0.5 ) * length * roughness * 0.3,
+								( p[ 2 ] + q[ 2 ] ) / 2 + ( Math.random() - 0.5 ) * length * roughness
+							], q );
+
+						}
+
+						points = next;
+
+					}
+
+					return points;
+
+				}
+
+				function strike() {
+
+					// most strikes in front of the viewer, a few to the side or behind
+					camera.getWorldDirection( forward );
+					const azimuth = Math.atan2( forward.x, forward.z ) + ( Math.random() - 0.5 ) * ( Math.random() < 0.75 ? 1.6 : 6 );
+					const distance = 1500 + Math.random() * 4500;
+					const x = camera.position.x + Math.sin( azimuth ) * distance, z = camera.position.z + Math.cos( azimuth ) * distance;
+					const base = clouds.bottom.value;
+
+					clouds.lightning.value.set( x - camera.position.x, base - camera.position.y, z - camera.position.z ).normalize();
+
+					// a first stroke, then a few return strokes down the same channel
+					state.strokes = [ { t: 0, a: 1, decay: 0.07 } ];
+					let t = 0;
+					const returns = 1 + Math.floor( Math.random() * 4 );
+
+					for ( let i = 0; i < returns; i ++ ) {
+
+						t += 0.05 + Math.random() * 0.13;
+						state.strokes.push( { t, a: 0.35 + Math.random() * 0.75, decay: 0.035 + Math.random() * 0.09 } );
+
+					}
+
+					state.time = 0;
+					state.peak = 0.6 + Math.random() * 0.6;
+					state.transmittance = Math.exp( - clouds.haze.value * distance );
+					state.bolt = Math.random() < 0.65;
+
+					if ( state.bolt ) {
+
+						const width = Math.max( 2, distance * 0.0012 );
+						const channel = displace( [ x, base, z ], [ x + ( Math.random() - 0.5 ) * 600, 0, z + ( Math.random() - 0.5 ) * 600 ], 7, 0.55 );
+						let segments = 0;
+
+						for ( let i = 1; i < channel.length; i ++ ) {
+
+							const along = i / channel.length;
+							segments = ribbon( segments, channel[ i - 1 ], channel[ i ], width, 1 - along * 0.25 );
+
+							// branches that fork off and fade
+							if ( Math.random() < 0.07 && along > 0.1 && along < 0.75 ) {
+
+								const start = channel[ i ];
+								const end = [ start[ 0 ] + ( Math.random() - 0.5 ) * 900, start[ 1 ] * ( 0.4 + Math.random() * 0.4 ), start[ 2 ] + ( Math.random() - 0.5 ) * 900 ];
+								const fork = displace( start, end, 5, 0.7 );
+								for ( let j = 1; j < fork.length; j ++ ) segments = ribbon( segments, fork[ j - 1 ], fork[ j ], width * 0.6, 0.45 * ( 1 - j / fork.length ) );
+
+							}
+
+						}
+
+						geometry.attributes.position.needsUpdate = true;
+						geometry.attributes.ribbon.needsUpdate = true;
+						geometry.setDrawRange( 0, segments * 6 );
+
+					}
+
+				}
+
+				function update( delta ) {
+
+					if ( weather.lightning > 0.05 ) {
+
+						state.next -= delta * weather.lightning;
+
+						if ( state.next <= 0 ) {
+
+							state.next = 3.5 + Math.random() * 11;
+							strike();
+
+						}
+
+					}
+
+					state.time += delta;
+
+					let flash = 0;
+					for ( const stroke of state.strokes ) if ( state.time >= stroke.t ) flash += stroke.a * Math.exp( - ( state.time - stroke.t ) / stroke.decay );
+					flash = flash > 0.004 ? flash * state.peak : 0;
+
+					// a flash is as bright by night, to an eye adapted to the dark: it dazzles ( up to a point )
+					const gain = Math.min( preExposure, 10 );
+					clouds.lightning.value.w = flash * 0.3 * gain / preExposure;
+					// the whole deck overhead glows a little, the strike far away through the rain
+					flashLight.intensity = flash * gain * ( 0.05 + 0.12 * state.transmittance );
+					// the channel is some ten thousand times brighter than the clouds: seen through the rain, it still glares
+					brightness.value = flash * 2e4 * gain * state.transmittance;
+					mesh.visible = state.bolt && flash > 0.02;
+
+				}
+
+				return { mesh, update, strike };
+
+			}
+
+			/**
+			 * Height of the island (metres above the sea) as a function of the world xz: a low
+			 * cay of coral sand with a few dunes on a wide bank of white sand a few metres deep,
+			 * with beds of seagrass ( as the banks of the Bahamas ). The bank evens out to one
+			 * depth toward the border of the map, and the far sea floor carries it on. The seagrass
+			 * cover is kept in the second channel.
+			 */
+			function createIslandCompute( heightmap ) {
+
+				return Fn( () => {
+
+					const x = instanceIndex.mod( HEIGHTMAP_SIZE ), y = instanceIndex.div( HEIGHTMAP_SIZE );
+					const p = vec2( x, y ).add( 0.5 ).div( HEIGHTMAP_SIZE ).sub( 0.5 ).mul( TERRAIN_SIZE ).toVar();
+
+					// an irregular coastline: distance from the shore, negative inland
+					const warp = vec2( mx_fractal_noise_float( vec3( p.mul( 0.0016 ), 0.3 ), 3 ), mx_fractal_noise_float( vec3( p.mul( 0.0016 ), 7.1 ), 3 ) );
+					const radius = length( p.add( warp.mul( 260 ) ) );
+					const coast = float( 650 ).mul( mx_fractal_noise_float( vec3( p.mul( 0.0009 ), 3.7 ), 2 ).mul( 0.25 ).add( 1 ) );
+					const s = radius.sub( coast ).toVar();
+
+					// land: the beach face rising at about 1:15 to the berm, then low, gentle dunes
+					const beach = exp( s.min( 0 ).div( 40 ) ).oneMinus().mul( 2.6 );
+					const inland = smoothstep( 40, 160, s.negate() );
+					const dunes = mx_fractal_noise_float( vec3( p.mul( 0.008 ), 1.3 ), 3 ).mul( 0.5 ).add( 0.5 ).clamp( 0, 1 ).mul( inland ).mul( 1.5 );
+
+					// sea: the shoreface, then the bank, deepening slowly, with low sand waves
+					const shoreface = exp( s.max( 0 ).div( 30 ).negate() ).oneMinus().mul( - 2.2 );
+					const bank = smoothstep( 40, 1100, s ).mul( - 2.3 );
+					const patches = mx_fractal_noise_float( vec3( p.mul( 0.02 ), 5.3 ), 3 ).mul( 0.4 ).mul( smoothstep( 60, 120, s ) );
+
+					// beds of seagrass in broad patches, in slight hollows, away from the surf
+					const beds = mx_fractal_noise_float( vec3( p.mul( 0.004 ), 6.1 ), 3 ).add( mx_noise_float( vec3( p.mul( 0.03 ), 2.7 ) ).mul( 0.12 ) );
+					const seagrass = smoothstep( 0.08, 0.2, beds ).mul( smoothstep( 70, 140, s ) ).toVar();
+
+					// toward the border the bank evens out to the depth of the far sea floor
+					const border = smoothstep( TERRAIN_SIZE * 0.36, TERRAIN_SIZE * 0.49, max( abs( p.x ), abs( p.y ) ) );
+					const sea = beach.add( dunes ).add( shoreface ).add( bank ).add( patches ).add( seagrass.mul( - 0.5 ) );
+					const height = mix( sea, BANK_DEPTH, border );
+
+					textureStore( heightmap, uvec2( x, y ), vec4( height, seagrass.mul( border.oneMinus() ), 0, 1 ) );
+
+				} )().compute( HEIGHTMAP_SIZE * HEIGHTMAP_SIZE, [ 64 ] ).setName( 'Island heightmap' );
+
+			}
+
+			/**
+			 * Tiling texture of white coral sand, baked once: fine grains, broad patches, pink
+			 * shell bits, dark grains, shell fragments and faint wind ripples ( after Horizon
+			 * Drive ). albedo: linear rgb; slope: the gradient of the relief, x and z.
+			 */
+			function createSandCompute( albedoTexture, slopeTexture ) {
+
+				// hashes and gradient noise that tile over the unit square for whole periods
+				const hash12 = Fn( ( [ p ] ) => {
+
+					const p3 = fract( vec3( p.x, p.y, p.x ).mul( 0.1031 ) ).toVar();
+					p3.addAssign( dot( p3, p3.yzx.add( 33.33 ) ) );
+					return fract( p3.x.add( p3.y ).mul( p3.z ) );
+
+				} ).setLayout( { name: 'sandHash12', type: 'float', inputs: [ { name: 'p', type: 'vec2' } ] } );
+
+				const hash22 = Fn( ( [ p ] ) => {
+
+					const p3 = fract( vec3( p.x, p.y, p.x ).mul( vec3( 0.1031, 0.1030, 0.0973 ) ) ).toVar();
+					p3.addAssign( dot( p3, p3.yzx.add( 33.33 ) ) );
+					return fract( p3.xx.add( p3.yz ).mul( p3.zy ) );
+
+				} ).setLayout( { name: 'sandHash22', type: 'vec2', inputs: [ { name: 'p', type: 'vec2' } ] } );
+
+				const gnoise = Fn( ( [ p, period ] ) => {
+
+					const i = floor( p ), f = p.sub( i );
+					const u = f.mul( f ).mul( f ).mul( f.mul( f.mul( 6 ).sub( 15 ) ).add( 10 ) );
+					const i0 = mod( i, period ), i1 = mod( i.add( 1 ), period );
+					const corner = ( c, o ) => dot( hash22( c ).mul( 2 ).sub( 1 ), f.sub( o ) );
+
+					return mix(
+						mix( corner( i0, vec2( 0, 0 ) ), corner( vec2( i1.x, i0.y ), vec2( 1, 0 ) ), u.x ),
+						mix( corner( vec2( i0.x, i1.y ), vec2( 0, 1 ) ), corner( i1, vec2( 1, 1 ) ), u.x ),
+						u.y
+					).mul( 1.5 );
+
+				} ).setLayout( { name: 'sandNoise', type: 'float', inputs: [ { name: 'p', type: 'vec2' }, { name: 'period', type: 'vec2' } ] } );
+
+				const fbm = ( uv, period, octaves, gain ) => {
+
+					let sum = float( 0 ), amplitude = 1, norm = 0;
+
+					for ( let o = 0; o < octaves; o ++ ) {
+
+						const p = vec2( period << o );
+						sum = sum.add( gnoise( uv.mul( p ).add( o * 17.13 ), p ).mul( amplitude ) );
+						norm += amplitude;
+						amplitude *= gain;
+
+					}
+
+					return sum.div( norm );
+
+				};
+
+				// x = distance to the nearest site, yz = its cell
+				const worley = Fn( ( [ uv, cells ] ) => {
+
+					const p = uv.mul( cells ), ip = floor( p ), fp = p.sub( ip );
+					const nearest = vec3( 9, 0, 0 ).toVar();
+
+					Loop( { start: - 1, end: 1, condition: '<=' }, { start: - 1, end: 1, condition: '<=' }, ( { i, j } ) => {
+
+						const g = vec2( float( j ), float( i ) );
+						const cell = mod( ip.add( g ), cells );
+						const d = length( g.add( hash22( cell.add( 3.1 ) ).sub( 0.5 ).mul( 0.9 ).add( 0.5 ) ).sub( fp ) );
+
+						If( d.lessThan( nearest.x ), () => nearest.assign( vec3( d, cell ) ) );
+
+					} );
+
+					return nearest;
+
+				} ).setLayout( { name: 'sandWorley', type: 'vec3', inputs: [ { name: 'uv', type: 'vec2' }, { name: 'cells', type: 'float' } ] } );
+
+				// linear albedo and height ( 0..1 ) at a point of the tile
+				const sand = ( uv ) => {
+
+					const grain = fbm( uv.add( 0.17 ), 64, 3, 0.6 ).toVar();
+					const broad = fbm( uv, 4, 4, 0.55 ).toVar();
+					const speck = hash12( floor( uv.mul( 720 ) ) ).toVar();
+					const color = vec3( 0.76, 0.73, 0.64 ).mul( grain.mul( 0.07 ).add( 1 ) ).mul( broad.mul( 0.06 ).add( 1 ) ).toVar();
+					color.assign( mix( color, vec3( 0.78, 0.55, 0.5 ), step( 0.975, speck ).mul( 0.7 ) ) );
+					color.assign( mix( color, vec3( 0.25, 0.23, 0.2 ), step( speck, 0.015 ).mul( 0.6 ) ) );
+
+					const warp = fbm( uv.add( 0.6 ), 3, 3, 0.5 );
+					const ripple = sin( uv.x.mul( 9 ).add( uv.y.mul( 4 ) ).add( warp.mul( 2.2 ) ).mul( Math.PI * 6 ) ).mul( 0.5 ).add( 0.5 );
+					const height = float( 0.45 ).add( broad.mul( 0.12 ) ).add( grain.mul( 0.04 ) ).add( ripple.mul( 0.06 ) ).toVar();
+
+					// shell fragments and coral bits
+					const w = worley( uv.add( 0.33 ), 38 ).toVar();
+					const shell = step( 0.86, hash12( w.yz ) ).mul( smoothstep( 0.16, 0.08, w.x ) ).toVar();
+					color.assign( mix( color, mix( vec3( 0.86, 0.84, 0.78 ), vec3( 0.82, 0.62, 0.55 ), hash12( w.yz.add( 3 ) ) ), shell ) );
+					height.addAssign( shell.mul( 0.25 ) );
+
+					return vec4( color, clamp( height, 0, 1 ) );
+
+				};
+
+				return Fn( () => {
+
+					const x = instanceIndex.mod( SAND_SIZE ), y = instanceIndex.div( SAND_SIZE );
+					const uv = vec2( x, y ).add( 0.5 ).div( SAND_SIZE ).toVar();
+					const texel = 1 / SAND_SIZE;
+
+					const heightAt = ( offset ) => sand( fract( uv.add( offset ) ) ).a;
+					const slope = SAND_RELIEF / ( SAND_TILE / SAND_SIZE ) * 0.5;
+					const gradient = vec2(
+						heightAt( vec2( texel, 0 ) ).sub( heightAt( vec2( - texel, 0 ) ) ),
+						heightAt( vec2( 0, texel ) ).sub( heightAt( vec2( 0, - texel ) ) )
+					).mul( slope );
+
+					textureStore( albedoTexture, uvec2( x, y ), vec4( sand( uv ).rgb, 1 ) );
+					textureStore( slopeTexture, uvec2( x, y ), vec4( gradient, 0, 1 ) );
+
+				} )().compute( SAND_SIZE * SAND_SIZE, [ 64 ] ).setName( 'Sand texture' );
+
+			}
+
+			/**
+			 * The ground: coral sand from the sea floor to the dunes, wet where the swash
+			 * reaches.
+			 */
+			/**
+			 * High islands on the horizon, volcanic, worn into ridges ( ridged fractal noise, Musgrave 1989 ):
+			 * a narrow beach, rain forest on the slopes, rock where they are steep.
+			 */
+			function createMountains() {
+
+				const noise = new ImprovedNoise();
+
+				const ridged = ( x, z ) => {
+
+					let sum = 0, amplitude = 0.5, frequency = 1;
+
+					for ( let i = 0; i < 6; i ++ ) {
+
+						const n = 1 - Math.abs( noise.noise( x * frequency, 0.5 + i * 7.3, z * frequency ) );
+						sum += n * n * amplitude;
+						amplitude *= 0.5;
+						frequency *= 2.1;
+
+					}
+
+					return sum;
+
+				};
+
+				const group = new THREE.Group();
+
+				const material = new THREE.MeshStandardNodeMaterial( { roughness: 0.9 } );
+				material.colorNode = Fn( () => {
+
+					const steep = smoothstep( 0.75, 0.55, normalWorld.y );
+					const forest = mix( vec3( 0.025, 0.045, 0.02 ), vec3( 0.04, 0.06, 0.025 ), smoothstep( 0, 400, positionWorld.y ) );
+					const rock = vec3( 0.13, 0.12, 0.1 );
+					const beach = smoothstep( 6, 2, positionWorld.y );
+
+					return mix( mix( forest, rock, steep ), vec3( 0.55, 0.5, 0.42 ), beach );
+
+				} )();
+
+				// ( x, z, radius, height ), metres
+				const islands = [
+					[ - 2500, - 6500, 2800, 1100 ], // toward the afternoon sun
+					[ 5500, 6500, 2400, 850 ],
+					[ 8000, 1000, 1500, 450 ],
+					[ - 6500, 1500, 1800, 600 ]
+				];
+
+				for ( const [ x, z, radius, height ] of islands ) {
+
+					const geometry = new THREE.PlaneGeometry( radius * 2.4, radius * 2.4, 256, 256 );
+					geometry.rotateX( - Math.PI / 2 );
+
+					const position = geometry.attributes.position;
+					const seed = x * 0.001;
+
+					for ( let i = 0; i < position.count; i ++ ) {
+
+						const px = position.getX( i ), pz = position.getZ( i );
+						const r = Math.hypot( px, pz ) / radius;
+
+						// a cone of a few peaks, cut into ridges
+						const mass = Math.max( 1 - r * r, 0 ) ** 1.5;
+						const peaks = 0.6 + 0.8 * noise.noise( px / radius * 1.3 + seed, 11.1, pz / radius * 1.3 );
+						const relief = ridged( px / radius * 2.2 + seed, pz / radius * 2.2 );
+
+						position.setY( i, height * mass * peaks * ( 0.35 + relief ) - 12 * smoothstep01( r - 0.9 ) );
+
+					}
+
+					geometry.computeVertexNormals();
+
+					const mesh = new THREE.Mesh( geometry, material );
+					mesh.position.set( x, 0, z );
+					group.add( mesh );
+
+				}
+
+				return group;
+
+			}
+
+			function smoothstep01( x ) {
+
+				const t = Math.min( Math.max( x * 5, 0 ), 1 );
+				return t * t * ( 3 - 2 * t );
+
+			}
+
+			function createTerrain( heightAt, seagrassAt ) {
+
+				const geometry = new THREE.PlaneGeometry( TERRAIN_SIZE, TERRAIN_SIZE, TERRAIN_SEGMENTS, TERRAIN_SEGMENTS );
+				geometry.rotateX( - Math.PI / 2 );
+
+				// the bank goes on to the horizon: a ring of sea floor around the map, at the depth of its border
+				const far = 40000, near = TERRAIN_SIZE / 2;
+				const ring = new THREE.Shape( [ new THREE.Vector2( - far, - far ), new THREE.Vector2( far, - far ), new THREE.Vector2( far, far ), new THREE.Vector2( - far, far ) ] );
+				ring.holes.push( new THREE.Path( [ new THREE.Vector2( - near, - near ), new THREE.Vector2( - near, near ), new THREE.Vector2( near, near ), new THREE.Vector2( near, - near ) ] ) );
+				const farGeometry = new THREE.ShapeGeometry( ring );
+				farGeometry.rotateX( - Math.PI / 2 );
+
+				// the coral sand, baked once
+
+				const sandTexture = ( type ) => {
+
+					const t = new THREE.StorageTexture( SAND_SIZE, SAND_SIZE );
+					t.type = type;
+					t.wrapS = t.wrapT = THREE.RepeatWrapping;
+					t.minFilter = THREE.LinearMipmapLinearFilter;
+					t.generateMipmaps = true;
+					t.anisotropy = 8;
+					return t;
+
+				};
+
+				const sandAlbedoTexture = sandTexture( THREE.UnsignedByteType );
+				const sandSlopeTexture = sandTexture( THREE.HalfFloatType );
+				renderer.compute( createSandCompute( sandAlbedoTexture, sandSlopeTexture ) );
+
+				const sandAlbedo = texture( sandAlbedoTexture );
+				const sandSlope = texture( sandSlopeTexture );
+
+				const material = new THREE.MeshStandardNodeMaterial();
+
+				material.positionNode = Fn( () => {
+
+					const p = positionGeometry.toVar();
+					return vec3( p.x, heightAt( p.xz ), p.z );
+
+				} )();
+
+				const texel = TERRAIN_SIZE / HEIGHTMAP_SIZE;
+
+				const xz = positionWorld.xz;
+				const h = positionWorld.y; // above the sea
+				const footprint = max( fwidth( xz.x ), fwidth( xz.y ) );
+
+				const slopeAt = Fn( () => {
+
+					const hx = heightAt( xz.add( vec2( texel, 0 ) ) ).sub( heightAt( xz.sub( vec2( texel, 0 ) ) ) );
+					const hz = heightAt( xz.add( vec2( 0, texel ) ) ).sub( heightAt( xz.sub( vec2( 0, texel ) ) ) );
+					return normalize( vec3( hx.negate(), texel * 2, hz.negate() ) );
+
+				} )();
+
+				// wet sand: saturated under the water and up to where the swash reaches ( about 0.3 m above
+				// the still water, see ocean.swash ), damp above it
+				const reach = mx_noise_float( vec3( xz.mul( 0.15 ), 2.9 ) ).mul( 0.1 ).add( 0.3 );
+				const damp = reach.add( mx_noise_float( vec3( xz.mul( 0.04 ), 7.7 ) ).mul( 0.3 ) ).add( 0.4 );
+				const swashed = max( smoothstep( reach, damp, h ).oneMinus().mul( 0.6 ), smoothstep( reach.sub( 0.05 ), reach, h ).oneMinus() ).toVar();
+				// the rain soaks all of it
+				const wetness = max( swashed, soaked.mul( 0.85 ) ).toVar();
+
+				// the relief of the grains and ripples on the sand
+				const relief = sandSlope.sample( xz.div( SAND_TILE ) ).xy;
+				// the ruts of the car ( Trails ): the swash fills them in within seconds, the sea in a minute
+				const ruts = trails.tracksAt( xz ).toVar();
+				const age = trails.time.sub( ruts.y );
+				const kept = mix( float( 1 ), mix( exp( age.div( - 60 ) ), exp( age.div( - 6 ) ), smoothstep( - 0.5, - 0.2, h ) ), smoothstep( 0.6, 0.9, swashed ) ).toVar();
+				const normal = normalize( slopeAt.sub( vec3( relief.x.add( ruts.z.mul( kept ) ), 0, relief.y.add( ruts.w.mul( kept ) ) ) ) );
+
+				// albedo ( linear ) of the coral sand
+				const albedo = Fn( () => {
+
+					const broad = mx_fractal_noise_float( vec3( xz.mul( 0.05 ), 4.4 ), 3 ).mul( 0.06 ).add( 1 );
+					const color = sandAlbedo.sample( xz.div( SAND_TILE ) ).rgb.mul( broad ).toVar();
+
+					// seagrass ( Thalassia ): a dark green cover over the sand, in tufts
+					const tufts = mx_noise_float( vec3( xz.mul( 0.8 ), 3.3 ) ).mul( 0.3 ).add( 0.85 ).clamp( 0, 1 );
+					color.assign( mix( color, vec3( 0.025, 0.045, 0.02 ), seagrassAt( xz ).mul( tufts ) ) );
+
+					// Lekner and Dorf 1988: a water film on a diffuse surface of albedo A (n = 1.33) traps
+					// light by total internal reflection, which the surface absorbs more:
+					// A' = ( 1 - re )( 1 - ri ) A / ( 1 - ri A ), re = 0.066, ri = 1 - ( 1 - re ) / n² = 0.472
+					const wet = color.mul( 0.934 * 0.528 ).div( color.mul( - 0.472 ).add( 1 ) );
+
+					return mix( color, wet, wetness ).mul( ruts.x.mul( kept ).min( 0 ).mul( 4 ).add( 1 ) ); // packed down, a little darker
+
+				} )();
+
+				// Edwards 2013 ( the sand of Journey ): single grains that catch the sun as glints
+				const glint = Fn( () => {
+
+					const L = lightDirectionUniform;
+					const V = normalize( cameraPosition.sub( positionWorld ) );
+					const cell = floor( xz.mul( 60 ) );
+					const r1 = fract( sin( dot( cell, vec2( 12.9898, 78.233 ) ) ).mul( 43758.5453 ) );
+					const r2 = fract( sin( dot( cell, vec2( 39.3468, 11.135 ) ) ).mul( 24634.6345 ) );
+					const facet = normalize( normal.add( vec3( r1.sub( 0.5 ), 0, r2.sub( 0.5 ) ).mul( 1.2 ) ) );
+
+					return pow( max( dot( reflect( L.negate(), facet ), V ), 0 ), 800 ).mul( smoothstep( 0.004, 0.012, footprint ).oneMinus() ).mul( wetness.oneMinus() ).mul( 6 );
+
+				} )();
+
+				material.colorNode = albedo;
+				material.normalNode = transformNormalToView( normal );
+				// the swash leaves a film of water that shines; under the sea the water surface reflects, and the
+				// sand in the water, of about the same index as its grains, does not shine at all
+				const film = smoothstep( 0.9, 1, swashed ).mul( smoothstep( - 0.15, 0, h ) );
+				material.roughnessNode = mix( mix( mix( float( 0.88 ), float( 0.5 ), soaked ), float( 0.2 ), film ), float( 1 ), smoothstep( 0, - 0.3, h ) );
+				material.emissiveNode = lightColor.mul( glint ).mul( clouds.shadowNode( positionWorld ) ).mul( ocean.sunlightNode( positionWorld ) ).mul( max( lightDirectionUniform.y, 0 ) );
+				// under the water the ambient light comes down through the water column
+				material.aoNode = ocean.ambientNode( positionWorld );
+
+				const mesh = new THREE.Mesh( geometry, material );
+				mesh.frustumCulled = false;
+
+				mesh.add( new THREE.Mesh( farGeometry, material ) );
+
+				return mesh;
+
+			}
+
+			function onWindowResize() {
+
+				camera.aspect = window.innerWidth / window.innerHeight;
+				camera.updateProjectionMatrix();
+
+				renderer.setSize( window.innerWidth, window.innerHeight );
+
+			}
+
+			function fly( delta ) {
+
+				const axis = ( a, b ) => ( keys.has( a ) ? 1 : 0 ) - ( keys.has( b ) ? 1 : 0 );
+				const step = flySpeed * delta * ( keys.has( 'ShiftLeft' ) || keys.has( 'ShiftRight' ) ? 5 : 1 );
+
+				camera.translateZ( - axis( 'KeyW', 'KeyS' ) * step );
+				camera.translateX( axis( 'KeyD', 'KeyA' ) * step );
+				camera.position.y += axis( 'KeyE', 'KeyQ' ) * step;
+
+			}
+
+			// for tests: ?cam=x,y,z,qx,qy,qz,qw holds the camera there, as L logs it
+			const fixedView = new URLSearchParams( location.search ).has( 'cam' ) ? new URLSearchParams( location.search ).get( 'cam' ).split( ',' ).map( Number ) : null;
+			const fixedFov = new URLSearchParams( location.search ).has( 'fov' ) ? Number( new URLSearchParams( location.search ).get( 'fov' ) ) : null;
+
+			function logView() {
+
+				const f = ( v, n = 2 ) => v.toFixed( n );
+				const q = new URLSearchParams();
+
+				if ( car !== null ) {
+
+					const forward = new THREE.Vector3( 0, 0, 1 ).applyQuaternion( car.quaternion );
+					q.set( 'at', [ f( car.position.x ), f( car.position.z ), f( Math.atan2( forward.x, forward.z ), 3 ) ].join( ',' ) );
+					if ( car.driving === false ) q.set( 'fly', '' );
+
+				}
+
+				q.set( 'time', f( parameters.time ) );
+				if ( parameters.weather !== 'clear' ) q.set( 'weather', parameters.weather );
+				q.set( 'cam', [ ...camera.position.toArray().map( ( v ) => f( v, 3 ) ), ...camera.quaternion.toArray().map( ( v ) => f( v, 5 ) ) ].join( ',' ) );
+				q.set( 'fov', f( camera.fov, 1 ) );
+				if ( window.viewSettings.retro.amount.value === 0 ) q.set( 'noretro', '' );
+				if ( window.viewSettings.particleScale.value !== 0.5 ) q.set( 'pscale', window.viewSettings.particleScale.value );
+
+				const url = location.origin + location.pathname + '?' + [ ...q ].map( ( [ k, v ] ) => v === '' ? k : `${ k }=${ v }` ).join( '&' ); // plain, the commas kept
+				const size = new THREE.Vector2();
+				renderer.getDrawingBufferSize( size );
+				const notes = [
+					`window ${ innerWidth }x${ innerHeight } @${ devicePixelRatio } ( ${ size.x }x${ size.y } )`,
+					`film look ${ window.viewSettings.retro.amount.value > 0 ? 'on' : 'off' }`,
+					`smoke resolution ${ window.viewSettings.particleScale.value }`,
+					car !== null ? `car ${ f( car.speed * 3.6, 1 ) } km/h${ car.driving ? '' : ', out of it' }${ car.autopilot !== null ? ', autopilot' : '' }` : 'no car'
+				];
+
+				console.log( `view: ${ url }\n  ${ notes.join( ' | ' ) }` );
+				navigator.clipboard?.writeText( `${ url }\n${ notes.join( ' | ' ) }` ).catch( () => {} );
+
+			}
+
+			function render() {
+
+				timer.update();
+
+				const delta = Math.min( timer.getDelta(), 0.1 );
+
+				if ( movie !== null ) movie.update( delta );
+				if ( car !== null ) car.update( delta, movie !== null && movie.playing ? movie.keys : keys, camera );
+				if ( car === null || car.driving === false ) fly( delta );
+				if ( fixedView !== null && ! ( movie !== null && movie.playing ) ) { camera.position.fromArray( fixedView ); camera.quaternion.fromArray( fixedView, 3 ); } // ?cam ( the movie has its own )
+				if ( fixedFov !== null && camera.fov !== fixedFov ) { camera.fov = fixedFov; camera.updateProjectionMatrix(); } // ?fov
+				if ( movie !== null ) movie.applyCamera( camera );
+				updateWeather( delta );
+
+				atmosphere.update( renderer, camera );
+				clouds.update( renderer, camera, delta * cloudTime ); // faster in the time lapse of the movie
+				ocean.update( renderer, delta );
+				rain.update( delta );
+				lightning.update( delta );
+
+				if ( needsEnvironment ) updateEnvironment();
+
+				renderPipeline.render();
+
+			}
+
+		</script>
+	</body>
+</html>

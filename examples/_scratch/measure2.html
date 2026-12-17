@@ -1,0 +1,40 @@
+<!DOCTYPE html><html><body><script type="importmap">{"imports":{"three":"../../build/three.webgpu.js","three/webgpu":"../../build/three.webgpu.js","three/tsl":"../../build/three.tsl.js","three/addons/":"../jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three/webgpu';
+import { Fn, Loop, float, vec2, vec3, exp, instancedArray, instanceIndex } from 'three/tsl';
+import { Atmosphere } from 'three/addons/objects/Atmosphere.js';
+import { Clouds } from 'three/addons/objects/Clouds.js';
+const q = new URLSearchParams( location.search );
+const renderer = new THREE.WebGPURenderer(); await renderer.init();
+const camera = new THREE.PerspectiveCamera( 55, 16 / 9, 0.1, 60000 ); camera.position.set( 0, 2, 0 );
+const atmosphere = new Atmosphere();
+const clouds = new Clouds( atmosphere );
+atmosphere.sunDirection.value.set( 0.3, 0.9, 0.2 ).normalize();
+for ( let i = 0; i < 3; i ++ ) { atmosphere.update( renderer, camera ); clouds.update( renderer, camera, 0.016 ); }
+await new Promise( ( r ) => setTimeout( r, 3000 ) );
+const N = 128, STEPS = 48;
+const out = instancedArray( N * N, 'float' );
+const c = Fn( () => {
+	const i = instanceIndex.mod( N ), j = instanceIndex.div( N );
+	const xz = vec2( float( i ), float( j ) ).add( 0.5 ).div( N ).mul( 48000 );
+	const depth = float( 0 ).toVar();
+	const dz = clouds.top.sub( clouds.bottom ).div( STEPS ).toVar();
+	Loop( STEPS, ( { i: k } ) => {
+		const p = vec3( xz.x, clouds.bottom.add( dz.mul( float( k ).add( 0.5 ) ) ), xz.y ).toVar();
+		depth.addAssign( clouds._density( p, clouds._weather( p ), true ).mul( dz ) );
+	} );
+	out.element( instanceIndex ).assign( exp( depth.mul( clouds.extinction ).negate() ) );
+} )().compute( N * N );
+const lines = [];
+for ( const cov of [ 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1 ] ) {
+	clouds.coverage.value = cov; clouds.update( renderer, camera, 0 );
+	clouds.cloudType.value = Number( q.get( 'type' ) ?? 0.95 );
+	clouds.flatness.value = Number( q.get( 'flat' ) ?? 0 );
+	renderer.compute( c );
+	const b = new Float32Array( await renderer.getArrayBufferAsync( out.value ) );
+	let covered = 0, opacity = 0;
+	for ( const t of b ) { if ( t < 0.5 ) covered ++; opacity += 1 - t; }
+	lines.push( `cov ${ cov } covered(T<0.5) ${ ( covered / b.length ).toFixed( 3 ) } mean opacity ${ ( opacity / b.length ).toFixed( 3 ) }` );
+}
+console.log( lines.join( '\n' ) );
+</script></body></html>

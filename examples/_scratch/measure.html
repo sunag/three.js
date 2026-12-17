@@ -1,0 +1,37 @@
+<!DOCTYPE html><html><body><script type="importmap">{"imports":{"three":"../../build/three.webgpu.js","three/webgpu":"../../build/three.webgpu.js","three/tsl":"../../build/three.tsl.js","three/addons/":"../jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three/webgpu';
+import { Fn, Loop, float, vec3, vec4, cos, sin, sqrt, instancedArray, instanceIndex, uniform } from 'three/tsl';
+import { Atmosphere } from 'three/addons/objects/Atmosphere.js';
+const renderer = new THREE.WebGPURenderer(); await renderer.init();
+const camera = new THREE.PerspectiveCamera( 55, 16 / 9, 0.1, 60000 ); camera.position.set( 0, 2, 0 );
+const atmosphere = new Atmosphere();
+const out = instancedArray( 1, 'vec4' );
+const N = 64;
+const c = Fn( () => {
+	const sum = vec3( 0 ).toVar();
+	Loop( N, N, ( { i, j } ) => {
+		// cosine weighted hemisphere: E = pi * mean( L ) over cosine-distributed directions
+		const u1 = float( i ).add( 0.5 ).div( N ), u2 = float( j ).add( 0.5 ).div( N );
+		const r = sqrt( u1 ), phi = u2.mul( Math.PI * 2 );
+		const d = vec3( r.mul( cos( phi ) ), sqrt( u1.oneMinus() ), r.mul( sin( phi ) ) );
+		sum.addAssign( atmosphere.skyColor( d ) );
+	} );
+	out.element( 0 ).assign( vec4( sum.mul( Math.PI / ( N * N ) ), 1 ) );
+} )().compute( 1 );
+const lines = [];
+const t = new THREE.Color();
+for ( const el of [ 90, 50, 30, 20, 10, 5, 2, 0, - 1, - 2, - 3, - 4, - 5, - 6, - 8, - 10, - 12, - 15, - 18 ] ) {
+	const e = el * Math.PI / 180;
+	atmosphere.sunDirection.value.set( Math.cos( e ), Math.sin( e ), 0 );
+	atmosphere.moonDirection.value.set( 0, - 1, 0 );
+	atmosphere.update( renderer, camera );
+	renderer.compute( c );
+	const b = new Float32Array( await renderer.getArrayBufferAsync( out.value ) );
+	const sky = 0.2126 * b[ 0 ] + 0.7152 * b[ 1 ] + 0.0722 * b[ 2 ];
+	atmosphere.getTransmittance( 0, atmosphere.sunDirection.value, t );
+	const direct = ( 0.2126 * t.r + 0.7152 * t.g + 0.0722 * t.b ) * Math.max( Math.sin( e ), 0 );
+	lines.push( `${ el } sky ${ sky.toExponential( 3 ) } direct ${ direct.toExponential( 3 ) } log10lux ${ Math.log10( ( sky + direct ) * 1.27e5 ).toFixed( 2 ) }` );
+}
+console.log( lines.join( '\n' ) );
+</script></body></html>

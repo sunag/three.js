@@ -1,0 +1,32 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{margin:0;overflow:hidden}</style></head><body>
+<script type="importmap">{"imports":{"three":"../../build/three.webgpu.js","three/webgpu":"../../build/three.webgpu.js","three/tsl":"../../build/three.tsl.js","three/addons/":"../jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three/webgpu';
+import { Atmosphere } from 'three/addons/objects/Atmosphere.js';
+const q = new URLSearchParams( location.search );
+const elev = parseFloat( q.get( 'elev' ) ?? 10 ), az = parseFloat( q.get( 'az' ) ?? 0 ), pitch = parseFloat( q.get( 'pitch' ) ?? 10 );
+const renderer = new THREE.WebGPURenderer( { antialias: true } );
+renderer.setSize( innerWidth, innerHeight );
+renderer.toneMapping = THREE.AgXToneMapping;
+renderer.toneMappingExposure = parseFloat( q.get( 'exp' ) ?? 10 );
+document.body.appendChild( renderer.domElement );
+await renderer.init();
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera( 70, innerWidth / innerHeight, 1, 200000 );
+camera.position.set( 0, 50, 0 );
+camera.rotation.order = 'YXZ'; camera.rotation.y = THREE.MathUtils.degToRad( az ); camera.rotation.x = THREE.MathUtils.degToRad( pitch );
+const atm = new Atmosphere();
+const sun = new THREE.Vector3().setFromSphericalCoords( 1, THREE.MathUtils.degToRad( 90 - elev ), Math.PI );
+atm.sunDirection.value.copy( sun );
+scene.backgroundNode = atm.skyNode;
+scene.fogNode = atm.aerialPerspectiveNode;
+const light = new THREE.DirectionalLight( 0xffffff, 1 ); light.position.copy( sun ); scene.add( light );
+atm.getSunTransmittance( 50, light.color );
+const ground = new THREE.Mesh( new THREE.PlaneGeometry( 200000, 200000 ).rotateX( - Math.PI / 2 ), new THREE.MeshStandardNodeMaterial( { color: 0x445533, roughness: 1 } ) );
+scene.add( ground );
+for ( let i = 0; i < 40; i ++ ) { const m = new THREE.Mesh( new THREE.BoxGeometry( 200, 400 + i * 30, 200 ), new THREE.MeshStandardNodeMaterial( { color: 0x888888 } ) ); m.position.set( ( i % 8 - 4 ) * 800, 200, - 500 - i * 1500 ); scene.add( m ); }
+const pm = new THREE.PMREMGenerator( renderer );
+atm.update( renderer, camera );
+scene.environment = pm.fromScene( atm.getEnvironmentScene() ).texture;
+renderer.setAnimationLoop( () => { atm.update( renderer, camera ); renderer.render( scene, camera ); } );
+</script></body></html>

@@ -3,6 +3,8 @@ import {
 	Color,
 	HalfFloatType,
 	LinearFilter,
+	MathUtils,
+	Matrix3,
 	Matrix4,
 	Mesh,
 	MeshBasicNodeMaterial,
@@ -15,9 +17,9 @@ import {
 } from 'three/webgpu';
 
 import {
-	Fn, If, Loop, abs, acos, cameraProjectionMatrix, clamp, cos, dot, exp, float, fwidth, instanceIndex, invocationLocalIndex, length, max, mix,
-	normalWorldGeometry, normalize, output, positionView, pow, select, sin, smoothstep, sqrt, texture, texture3D, textureStore, uniform, uvec2, uvec3,
-	vec2, vec3, vec4, workgroupArray, workgroupBarrier, workgroupId
+	Fn, If, Loop, abs, acos, asin, atan, cameraProjectionMatrix, clamp, cos, cross, dot, exp, float, floor, fwidth, hash, instanceIndex, inverseSqrt, invocationLocalIndex,
+	length, log2, luminance, max, mix, mx_fractal_noise_float, mx_noise_float, normalWorldGeometry, normalize, output, positionView, pow, select, sin, smoothstep, sqrt,
+	texture, texture3D, textureSize, textureStore, time, uniform, uvec2, uvec3, vec2, vec3, vec4, workgroupArray, workgroupBarrier, workgroupId
 } from 'three/tsl';
 
 const PI = Math.PI;
@@ -28,6 +30,16 @@ const MULTI_SCATTERING_DIRECTIONS = 64; // 8 x 8, one invocation each
 const SKY_VIEW_SIZE = [ 192, 108 ];
 const AERIAL_PERSPECTIVE_SIZE = 32;
 const PLANET_RADIUS_OFFSET = 0.01; // km
+
+// the night
+const SUN_MAGNITUDE = - 26.74;
+const MOON_COLOR = new Color( 1.086, 0.989, 0.858 ); // the lunar albedo, twice as high in the red as in the blue (Jensen et al. 2001)
+const EARTHSHINE = 1.3e-4; // of the radiance of the full moon, on the dark side of a new moon
+const NIGHT_GLOW = [ 1.22e-9, 1.42e-9, 1.16e-9 ]; // 1/sr, of the sun illuminance: 22 magnitudes per square arcsecond
+const AIRGLOW_ALTITUDE = 80; // km
+const STAR_CELLS = 256; // per side of a face of the cube the stars are spread on
+const STAR_MAGNITUDE = 6.5; // the faintest stars drawn
+const MOON_MAP_MEAN = 0.267; // the mean of the near side of the map of the moon of the examples, linear
 
 // [ Hillaire 2020, sample code ] maps [ 0, 1 ] to texel centres and back
 
@@ -43,7 +55,8 @@ const fromSubUvsToUnit = ( u, resolution ) => u.sub( 0.5 / resolution ).mul( res
  * - transmittance (256x64), in the parameterization of Bruneton 2017;
  * - multiple scattering (32x32): the infinite series of scattering orders of an
  *   isotropic medium, solved as a geometric series (equations 5 to 10 of the paper);
- * - sky-view (192x108): the sky around the observer, relative to the sun azimuth,
+ * - sky-view (192x108, one for the sun and one for the moon): the sky around the
+ *   observer, relative to the azimuth of the light,
  *   with more texels toward the horizon;
  * - aerial perspective (32x32x32): luminance and transmittance in camera froxels,
  *   applied to every material through `scene.fogNode`.
@@ -62,8 +75,22 @@ const fromSubUvsToUnit = ( u, resolution ) => u.sub( 0.5 / resolution ).mul( res
  *   column, writing each slice as the ray goes through it (as volumetric fog is,
  *   in Wronski 2014 and Hillaire 2015), instead of one ray per froxel: 32 times
  *   fewer rays for the same sample distribution, 2 samples per slice;
- * - the tables are computed for a sun illuminance of 1 and scaled when sampled,
- *   so changing the sun intensity costs nothing.
+ * - the illuminance is applied in the tables computed every frame ( sky-view and
+ *   aerial perspective ) rather than when they are sampled: the values stay in the
+ *   range of half floats when the illuminances carry an exposure ( a pre-exposure, as
+ *   in Lagarde and de Rousiers 2014 ), from noon to a moonless night.
+ *
+ * At night the moon lights the atmosphere as a second source, with a sky-view table
+ * of its own and in the same aerial perspective pass. Its illuminance follows from its
+ * angle to the sun ( the magnitude law of Allen 1973 ), its colour from the lunar albedo
+ * and its disc from the Lommel-Seeliger law, with no limb darkening at full moon
+ * ( Jensen et al. 2001 ). Behind the air are the stars, as many per magnitude as in the
+ * bright star catalogue, and the faint glow of the night sky ( airglow, zodiacal light
+ * and starlight, 22 magnitudes per square arcsecond ), brighter toward the horizon where
+ * the emitting layer is seen at a slant ( van Rhijn 1921 ).
+ *
+ * On the horizon the discs of the sun and the moon are drawn larger, as they are seen there
+ * ( the moon illusion, Kaufman and Rock 1962 ).
  *
  * Distances in the atmosphere are in kilometres; the scene unit is set with
  * `kilometersPerUnit` (metres by default).
@@ -71,6 +98,7 @@ const fromSubUvsToUnit = ( u, resolution ) => u.sub( 0.5 / resolution ).mul( res
  * ```js
  * const atmosphere = new Atmosphere();
  * atmosphere.sunDirection.value.copy( sunDirection );
+ * atmosphere.moonDirection.value.copy( moonDirection );
  *
  * scene.backgroundNode = atmosphere.skyNode;
  * scene.fogNode = atmosphere.aerialPerspectiveNode;
@@ -88,6 +116,14 @@ const fromSubUvsToUnit = ( u, resolution ) => u.sub( 0.5 / resolution ).mul( res
  * - Wronski 2014, Volumetric Fog: Unified Compute Shader-Based Solution to Atmospheric Scattering, SIGGRAPH.
  * - Hillaire 2015, Towards Unified and Physically-Based Volumetric Lighting in Frostbite, SIGGRAPH.
  * - Hestroffer and Magnan 1998, Wavelength Dependency of the Solar Limb Darkening, A&A 333.
+ * - Jensen, Durand, Stark, Premoze, Dorsey and Shirley 2001, A Physically-Based Night Sky Model, SIGGRAPH.
+ * - Allen 1973, Astrophysical Quantities, 3rd edition: the magnitude of the moon with its phase.
+ * - Lagarde and de Rousiers 2014, Moving Frostbite to Physically Based Rendering, SIGGRAPH course.
+ * - Rozenberg 1966, Twilight: A Study in Atmospheric Optics, Plenum Press.
+ * - van Rhijn 1921, On the brightness of the sky at night and the total amount of starlight, Groningen 31.
+ * - Young 1967, Photometric error analysis. VI. Confirmation of Reiger's theory of scintillation, AJ 72.
+ * - Kaufman and Rock 1962, The Moon Illusion, Science 136.
+ * - Deepak, Box and Box 1982, Experimental validation of the solar aureole technique, Applied Optics 21.
  *
  * @three_import import { Atmosphere } from 'three/addons/objects/Atmosphere.js';
  */
@@ -174,6 +210,107 @@ class Atmosphere {
 		this.sunAngularRadius = uniform( 0.004675 );
 
 		/**
+		 * Unit vector toward the moon. Its phase and its illuminance follow from its angle
+		 * to the sun.
+		 *
+		 * @type {UniformNode<vec3>}
+		 */
+		this.moonDirection = uniform( new Vector3( 0, - 1, 0 ) );
+
+		/**
+		 * Angular radius of the moon disc, radians.
+		 *
+		 * @type {UniformNode<float>}
+		 */
+		this.moonAngularRadius = uniform( 0.0045 );
+
+		/**
+		 * How much larger the sun and the moon look on the horizon than high in the sky: the
+		 * moon illusion ( Kaufman and Rock 1962 ), which fades over the first thirty degrees of
+		 * elevation. The disc grows and gives as much light, its surface dimmer. 1 draws them at
+		 * their true size.
+		 *
+		 * @type {UniformNode<float>}
+		 * @default 2
+		 */
+		this.horizonScale = uniform( 2 );
+
+		/**
+		 * How much larger the sun and the moon are drawn than their true size, everywhere in the
+		 * sky: at their true size they are a few pixels wide in a wide view. As on the horizon,
+		 * the disc gives as much light.
+		 *
+		 * @type {UniformNode<float>}
+		 * @default 3
+		 */
+		this.sunScale = uniform( 3 );
+		this.moonScale = uniform( 3 );
+
+		/**
+		 * The exposure the image is shown with, per unit of radiance ( from an auto exposure ),
+		 * or null. When set, the disc of the moon is drawn as an eye that looks at it sees it,
+		 * adapted to it: its surface and its seas within the white of the display, not a glare.
+		 * Its light on the scene and in the sky stays as it is.
+		 *
+		 * @type {?Node<float>}
+		 * @default null
+		 */
+		this.exposureNode = null;
+
+		/**
+		 * A map of the albedo of the moon ( equirectangular, the near side in the middle ), or
+		 * null for its seas drawn from noise. The near side faces the observer, its north toward
+		 * the celestial pole ( `starRotation` ).
+		 *
+		 * @type {?Texture}
+		 * @default null
+		 */
+		this.moonTexture = null;
+
+		/**
+		 * How bright the lit disc of the moon is shown, at most, with `exposureNode`: 1 is the white
+		 * of the display before the tone mapping.
+		 *
+		 * @type {UniformNode<float>}
+		 * @default 1.2
+		 */
+		this.moonBrightness = uniform( 1.2 );
+
+		/**
+		 * Scale of the twinkling of the stars ( the scintillation from the turbulence of the
+		 * air ): 0 for steady stars.
+		 *
+		 * @type {UniformNode<float>}
+		 * @default 1
+		 */
+		this.twinkle = uniform( 1 );
+
+		/**
+		 * The glow around the moon, the aureole: the part of its light the aerosols scatter a
+		 * little forward, and the glare of the eye. It follows the phase.
+		 *
+		 * @type {UniformNode<float>}
+		 * @default 0.005
+		 */
+		this.moonGlow = uniform( 0.005 );
+
+		/**
+		 * The angular size of the glow around the moon, radians: where it falls to about a third.
+		 *
+		 * @type {UniformNode<float>}
+		 * @default 0.03
+		 */
+		this.moonGlowRadius = uniform( 0.03 );
+
+		/**
+		 * Rotation from the world to the equatorial frame the stars are fixed in: it turns
+		 * with the sidereal time.
+		 *
+		 * @type {UniformNode<mat3>}
+		 */
+		this.starRotation = uniform( new Matrix3() );
+
+		/**
 		 * Rayleigh scattering coefficients, 1/km.
 		 *
 		 * @type {UniformNode<vec3>}
@@ -234,12 +371,17 @@ class Atmosphere {
 		this._viewHeight = uniform( bottomRadius + groundAltitude + 0.001 );
 		this._inverseProjection = uniform( new Matrix4() );
 		this._cameraWorld = uniform( new Matrix4() );
+		this._moonIlluminance = uniform( new Color() );
+		this._moonRadiance = uniform( new Color() ); // of the lit disc, for a reflectance of 1
+		this._earthshine = uniform( new Color() ); // radiance of the dark side
+		this._moonOn = uniform( 0 ); // whether the moon lights the sky
 
 		// tables
 
 		this.transmittanceTexture = createTexture( ...TRANSMITTANCE_SIZE, 'Atmosphere.transmittance' );
 		this.multiScatteringTexture = createTexture( MULTI_SCATTERING_SIZE, MULTI_SCATTERING_SIZE, 'Atmosphere.multiScattering' );
-		this.skyViewTexture = createTexture( ...SKY_VIEW_SIZE, 'Atmosphere.skyView' );
+		// the sun's table above the moon's
+		this.skyViewTexture = createTexture( SKY_VIEW_SIZE[ 0 ], SKY_VIEW_SIZE[ 1 ] * 2, 'Atmosphere.skyView' );
 
 		this.aerialPerspectiveTexture = new Storage3DTexture( AERIAL_PERSPECTIVE_SIZE, AERIAL_PERSPECTIVE_SIZE, AERIAL_PERSPECTIVE_SIZE );
 		this.aerialPerspectiveTexture.type = HalfFloatType;
@@ -255,13 +397,14 @@ class Atmosphere {
 
 		this._transmittanceCompute = this._createTransmittance();
 		this._multiScatteringCompute = this._createMultiScattering();
-		this._skyViewCompute = this._createSkyView();
+		this._skyViewCompute = this._createSkyView( this.sunDirection, this.sunIlluminance, 0, 'Atmosphere sky-view' );
+		this._moonSkyViewCompute = this._createSkyView( this.moonDirection, this._moonIlluminance, 1, 'Atmosphere moon sky-view' );
 		this._aerialPerspectiveCompute = this._createAerialPerspective();
 
 		this._parametersKey = '';
 
 		/**
-		 * The sky with the sun disc, for `scene.backgroundNode`.
+		 * The sky with the sun, the moon and the stars, for `scene.backgroundNode`.
 		 *
 		 * @type {Node<vec3>}
 		 */
@@ -548,7 +691,13 @@ class Atmosphere {
 
 	}
 
-	_createSkyView() {
+	/**
+	 * The sky-view table of a light: the sun ( index 0, with the glow of the night sky ) or
+	 * the moon ( index 1 ).
+	 *
+	 * @private
+	 */
+	_createSkyView( light, illuminance, index, name ) {
 
 		const [ width, height ] = SKY_VIEW_SIZE;
 		const Rb = this.bottomRadius;
@@ -570,11 +719,12 @@ class Atmosphere {
 			const mu = cos( select( uv.y.lessThan( 0.5 ), above, below ) ).toVar();
 			const lightViewCos = uv.x.mul( uv.x ).mul( 2 ).sub( 1 ).negate().toVar();
 
-			const muS = this.sunDirection.y.toVar();
+			const muS = light.y.toVar();
 			const sinZ = sqrt( mu.mul( mu ).oneMinus().max( 0 ) );
 			const nu = sinZ.mul( lightViewCos ).mul( sqrt( muS.mul( muS ).oneMinus().max( 0 ) ) ).add( mu.mul( muS ) ).toVar();
 
-			const tMax = select( this._intersectsGround( r, mu ), this._distanceToBottom( r, mu ), this._distanceToTop( r, mu ) ).toVar();
+			const ground = this._intersectsGround( r, mu ).toVar();
+			const tMax = select( ground, this._distanceToBottom( r, mu ), this._distanceToTop( r, mu ) ).toVar();
 
 			// variable sample count, quadratic distribution (the reference's VariableSampleCount)
 			const count = mix( float( minSamples ), float( maxSamples ), clamp( tMax.mul( 0.01 ), 0, 1 ) ).toVar();
@@ -604,9 +754,18 @@ class Atmosphere {
 
 			} );
 
-			textureStore( this.skyViewTexture, uvec2( x, y ), vec4( state.L, 1 ) );
+			if ( index === 0 ) {
 
-		} )().compute( width * height, [ 64 ] ).setName( 'Atmosphere sky-view' );
+				// the glow of the night sky, from a thin layer seen at a slant ( van Rhijn 1921 ), through the air
+				const k = Rb / ( Rb + AIRGLOW_ALTITUDE );
+				const vanRhijn = inverseSqrt( mu.mul( mu ).oneMinus().mul( k * k ).oneMinus() );
+				state.L.addAssign( vec3( ...NIGHT_GLOW ).mul( vanRhijn ).mul( state.T ).mul( select( ground, float( 0 ), float( 1 ) ) ) );
+
+			}
+
+			textureStore( this.skyViewTexture, uvec2( x, y.add( height * index ) ), vec4( state.L.mul( illuminance ), 1 ) );
+
+		} )().compute( width * height, [ 64 ] ).setName( name );
 
 	}
 
@@ -631,6 +790,11 @@ class Atmosphere {
 			const nu = dot( direction, this.sunDirection ).toVar();
 			const phaseR = this._rayleighPhase( nu ).toVar(), phaseM = this._miePhase( nu ).toVar();
 
+			const moon = this.moonDirection;
+			const muM = moon.y.toVar();
+			const nuM = dot( direction, moon ).toVar();
+			const moonPhaseR = this._rayleighPhase( nuM ).toVar(), moonPhaseM = this._miePhase( nuM ).toVar();
+
 			const state = { L: vec3( 0 ).toVar(), T: vec3( 1 ).toVar() };
 			const tPrevious = float( 0 ).toVar();
 
@@ -648,12 +812,23 @@ class Atmosphere {
 					const rt = sqrt( t.mul( t ).add( r.mul( mu ).mul( t ).mul( 2 ) ).add( r.mul( r ) ) ).max( Rb + PLANET_RADIUS_OFFSET ).toVar();
 					const muSt = r.mul( muS ).add( t.mul( nu ) ).div( rt ).toVar();
 					const d = this._densities( rt.sub( Rb ) ).toVar();
-					const scatteringR = this.rayleighScattering.mul( d.x ), scatteringM = this.mieScattering.mul( d.y );
+					const scatteringR = this.rayleighScattering.mul( d.x ).toVar(), scatteringM = this.mieScattering.mul( d.y ).toVar();
 
 					const single = this._sunTransmittance( rt, muSt ).mul( scatteringR.mul( phaseR ).add( scatteringM.mul( phaseM ) ) );
 					const multiple = this._multiScatteringAt( rt, muSt ).mul( scatteringR.add( scatteringM ) );
+					const source = single.add( multiple ).mul( this.sunIlluminance ).toVar();
 
-					this._accumulate( state, single.add( multiple ), this._extinction( d ), dt );
+					// the moon, the same way
+					If( this._moonOn.greaterThan( 0 ), () => {
+
+						const muMt = r.mul( muM ).add( t.mul( nuM ) ).div( rt ).toVar();
+						const moonSingle = this._sunTransmittance( rt, muMt ).mul( scatteringR.mul( moonPhaseR ).add( scatteringM.mul( moonPhaseM ) ) );
+						const moonMultiple = this._multiScatteringAt( rt, muMt ).mul( scatteringR.add( scatteringM ) );
+						source.addAssign( moonSingle.add( moonMultiple ).mul( this._moonIlluminance ) );
+
+					} );
+
+					this._accumulate( state, source, this._extinction( d ), dt );
 
 				}
 
@@ -671,56 +846,272 @@ class Atmosphere {
 	// ------------------------------------------------------------------ nodes
 
 	/**
-	 * Returns the radiance of the sky in a direction, from the sky-view table.
+	 * Returns the radiance of the sky in a direction, from the sky-view tables of the sun
+	 * and the moon, with the glow of the night sky.
 	 *
 	 * @param {Node<vec3>} directionNode - World direction (unit vector).
-	 * @param {boolean} [showSun=false] - Whether to draw the sun disc.
+	 * @param {boolean} [showCelestial=false] - Whether to draw the sun, the moon and the stars.
 	 * @return {Node<vec3>}
 	 */
-	skyColor( directionNode, showSun = false ) {
+	skyColor( directionNode, showCelestial = false ) {
 
 		return Fn( () => {
 
 			const direction = normalize( directionNode ).toVar();
-			const sun = this.sunDirection;
 			const r = this._viewHeight;
 			const mu = direction.y;
-
-			const horizontal = direction.xz.toVar(), sunHorizontal = sun.xz.toVar();
-			const lengths = length( horizontal ).mul( length( sunHorizontal ) );
-			const lightViewCos = select( lengths.greaterThan( 1e-5 ), dot( horizontal, sunHorizontal ).div( lengths ), float( 1 ) );
+			const horizontal = direction.xz.toVar();
 			const ground = this._intersectsGround( r, mu ).toVar();
 
-			const color = this._skyView.sample( this._skyViewUv( ground, mu, lightViewCos, r ) ).level( 0 ).rgb.toVar();
+			// the tables are relative to the azimuth of their light
+			const lightSky = ( light, index ) => {
 
-			if ( showSun ) {
+				const lengths = length( horizontal ).mul( length( light.xz ) );
+				const lightViewCos = select( lengths.greaterThan( 1e-5 ), dot( horizontal, light.xz ).div( lengths ), float( 1 ) );
+				const uv = this._skyViewUv( ground, mu, lightViewCos, r );
+				return this._skyView.sample( vec2( uv.x, uv.y.add( index ).mul( 0.5 ) ) ).level( 0 ).rgb;
 
-				// the disc, limb darkened (Hestroffer and Magnan 1998), averaging the sun illuminance over its solid angle
-				const radius = this.sunAngularRadius;
-				const angle = acos( clamp( dot( direction, sun ), - 1, 1 ) );
-				const x = angle.div( radius ).toVar();
-				const muDisc = sqrt( x.mul( x ).oneMinus().max( 0 ) );
-				const alpha = vec3( 0.397, 0.503, 0.652 );
-				const limb = pow( vec3( muDisc ), alpha ).mul( alpha.add( 2 ).mul( 0.5 ) ); // mean of mu^alpha over the disc is 2 / ( alpha + 2 )
-				const aa = max( fwidth( x ), 1e-3 );
-				const disc = smoothstep( aa.oneMinus(), aa.add( 1 ), x ).oneMinus().mul( select( ground, float( 0 ), float( 1 ) ) );
-				const radiance = float( 1 ).div( radius.mul( radius ).mul( PI ) ); // illuminance of 1 over the disc
+			};
 
-				If( disc.greaterThan( 0 ), () => {
+			const color = lightSky( this.sunDirection, 0 ).add( lightSky( this.moonDirection, 1 ).mul( this._moonOn ) ).toVar();
 
-					color.addAssign( this._transmittance.sample( this._transmittanceUv( r, mu ) ).level( 0 ).rgb.mul( limb ).mul( radiance.mul( disc ) ) );
+			if ( showCelestial ) {
 
-				} );
+				// what the air lets through from beyond it
+				const transmittance = this._transmittance.sample( this._transmittanceUv( r, mu ) ).level( 0 ).rgb.mul( select( ground, float( 0 ), float( 1 ) ) ).toVar();
+
+				const pixel = length( fwidth( direction ) ).mul( 0.7 ).toVar(); // radians
+				const moon = this._moonDisc( direction, pixel ).toVar();
+
+				color.addAssign( this._sunDisc( direction ).add( moon.rgb ).add( this._moonGlow( direction ).mul( moon.a.oneMinus() ) ).add( this._stars( direction, pixel ).mul( moon.a.oneMinus() ) ).mul( transmittance ) );
 
 			}
 
-			return color.mul( this.sunIlluminance );
+			return color;
 
 		} )();
 
 	}
 
-	_createAerialPerspectiveNode() {
+	/**
+	 * The sun disc, limb darkened ( Hestroffer and Magnan 1998 ), averaging the sun
+	 * illuminance over its solid angle.
+	 *
+	 * @private
+	 */
+	_sunDisc( direction ) {
+
+		return Fn( () => {
+
+			const radius = this.sunAngularRadius.mul( this._apparentScale( this.sunDirection, this.sunScale ) );
+			const x = acos( clamp( dot( direction, this.sunDirection ), - 1, 1 ) ).div( radius ).toVar();
+			const muDisc = sqrt( x.mul( x ).oneMinus().max( 0 ) );
+			const alpha = vec3( 0.397, 0.503, 0.652 );
+			const limb = pow( vec3( muDisc ), alpha ).mul( alpha.add( 2 ).mul( 0.5 ) ); // mean of mu^alpha over the disc is 2 / ( alpha + 2 )
+			const aa = max( fwidth( x ), 1e-3 );
+			const disc = smoothstep( aa.oneMinus(), aa.add( 1 ), x ).oneMinus();
+			const radiance = float( 1 ).div( radius.mul( radius ).mul( PI ) ); // illuminance of 1 over the disc
+
+			return limb.mul( radiance.mul( disc ) ).mul( this.sunIlluminance );
+
+		} )();
+
+	}
+
+	/**
+	 * How much larger a disc is drawn at the elevation of its centre ( the moon illusion ).
+	 *
+	 * @private
+	 */
+	_apparentScale( light, scale ) {
+
+		return mix( this.horizonScale, float( 1 ), smoothstep( 0, 0.5, light.y ) ).mul( scale );
+
+	}
+
+	/**
+	 * The moon disc ( rgb ) and how much of the sky behind it it hides ( a ).
+	 *
+	 * @private
+	 */
+	_moonDisc( direction, pixel ) {
+
+		return Fn( () => {
+
+			const moon = this.moonDirection;
+			const radius = this.moonAngularRadius.mul( this._apparentScale( moon, this.moonScale ) ).toVar();
+			const result = vec4( 0 ).toVar();
+
+			If( dot( direction, moon ).greaterThan( cos( radius.mul( 1.5 ) ) ), () => {
+
+				// a frame on the disc, its north toward the celestial pole
+				const pole = vec3( 0, 0, 1 ).mul( this.starRotation ).toVar();
+				const north = select( abs( dot( pole, moon ) ).greaterThan( 0.999 ), vec3( 0, 1, 0 ), pole );
+				const right = normalize( cross( moon, north ) ).toVar();
+				const up = cross( right, moon ).toVar();
+				const q = vec2( dot( direction, right ), dot( direction, up ) ).div( sin( radius ) ).toVar();
+				const rho = length( q ).toVar();
+				const mu = sqrt( rho.mul( rho ).oneMinus().max( 0 ) ).toVar(); // toward the viewer
+				const n = right.mul( q.x ).add( up.mul( q.y ) ).sub( moon.mul( mu ) ).toVar();
+
+				// Lommel-Seeliger: a full moon is as bright at its edge as at its centre
+				const mu0 = max( dot( n, this.sunDirection ), 0 );
+				const lit = mu0.mul( 2 ).div( mu0.add( mu ).max( 1e-4 ) );
+
+				let albedo;
+
+				if ( this.moonTexture !== null ) {
+
+					// the near side: selenographic longitude and latitude of the point seen
+					const lonLat = vec2( atan( q.x, mu ), asin( clamp( q.y, - 1, 1 ) ) );
+					const uv = lonLat.div( vec2( 2 * PI, PI ) ).add( 0.5 );
+					const map = texture( this.moonTexture );
+
+					// a level of detail for the size of the disc on screen ( a hemisphere is half the map wide )
+					const texels = float( textureSize( map, 0 ).x ).mul( 0.25 ).mul( pixel ).div( radius );
+					albedo = map.sample( uv ).level( log2( texels.max( 1 ) ) ).r.div( MOON_MAP_MEAN );
+
+				} else {
+
+					// the maria, plains of dark basalt
+					const maria = smoothstep( 0.05, 0.4, mx_fractal_noise_float( vec3( q.mul( 1.6 ), mu ).add( 4.7 ), 4 ) );
+					albedo = mix( 1.18, 0.6, maria );
+
+				}
+
+				const aa = pixel.div( radius ).max( 1e-3 );
+				const coverage = smoothstep( aa.oneMinus(), aa.add( 1 ), rho ).oneMinus();
+
+				// as bright in all, however large it looks
+				const spread = this.moonAngularRadius.div( radius ).pow( 2 );
+				const radiance = this._moonRadiance.mul( lit ).add( this._earthshine ).mul( albedo ).mul( spread ).toVar();
+
+				if ( this.exposureNode !== null ) {
+
+					// the eye looking at the moon adapts to it: the lit disc no brighter than the white
+					// of the display, its seas darker
+					const shown = luminance( this._moonRadiance.mul( spread ) ).mul( this.exposureNode );
+					radiance.mulAssign( this.moonBrightness.div( shown.max( this.moonBrightness ) ) );
+
+				}
+
+				result.assign( vec4( radiance.mul( coverage ), coverage ) );
+
+			} );
+
+			return result;
+
+		} )();
+
+	}
+
+	/**
+	 * The glow around the moon: a part of its light spread around the disc, falling with the
+	 * angle from the limb as the aureole ( about as its cube far out, Deepak et al. 1982 ). In
+	 * the units of the sky, so the eye adapts to it as to the rest.
+	 *
+	 * @private
+	 */
+	_moonGlow( direction ) {
+
+		return Fn( () => {
+
+			const moon = this.moonDirection;
+			const radius = this.moonAngularRadius.mul( this._apparentScale( moon, this.moonScale ) );
+			const width = this.moonGlowRadius.max( 1e-4 ).toVar();
+			const x = acos( clamp( dot( direction, moon ), - 1, 1 ) ).sub( radius ).max( 0 ).div( width );
+
+			// ( 1 + x² )^-1.5, normalised over the sky
+			const profile = x.mul( x ).add( 1 ).pow( - 1.5 ).div( width.mul( width ).mul( 2 * PI ) );
+
+			return this._moonIlluminance.mul( this.moonGlow ).mul( profile ).mul( this._moonOn );
+
+		} )();
+
+	}
+
+	/**
+	 * The stars: at most one per cell of a grid on a cube, as many per magnitude as in the
+	 * bright star catalogue ( about 4.7 x 10^( 0.51 m ) brighter than m over the sky ), each
+	 * a point, within a pixel. They twinkle ( Young 1967 ), more toward the horizon.
+	 *
+	 * @private
+	 */
+	_stars( direction, pixel ) {
+
+		return Fn( () => {
+
+			const N = STAR_CELLS;
+			const d = this.starRotation.mul( direction ).toVar();
+			const a = abs( d ).toVar();
+			const major = max( a.x, max( a.y, a.z ) ).toVar();
+			const onX = a.x.greaterThanEqual( major ), onY = a.y.greaterThanEqual( major ).and( onX.not() );
+			const sign = select( onX, d.x, select( onY, d.y, d.z ) ).sign().toVar();
+			const uv = select( onX, d.yz, select( onY, d.xz, d.xy ) ).div( major ).toVar();
+
+			const face = select( onX, float( 0 ), select( onY, float( 2 ), float( 4 ) ) ).add( sign.mul( - 0.5 ).add( 0.5 ) );
+			const cell = floor( uv.mul( 0.5 ).add( 0.5 ).mul( N ) ).toVar();
+			const key = face.mul( N * N ).add( cell.y.mul( N ) ).add( cell.x ).toVar();
+
+			// the brightness rank of the cell, weighted by its solid angle
+			const centre = cell.add( 0.5 ).div( N ).mul( 2 ).sub( 1 );
+			const solidAngle = float( 24 / ( 4 * PI ) ).div( pow( dot( centre, centre ).add( 1 ), 1.5 ) );
+			const rank = hash( key ).mul( 6 * N * N ).div( solidAngle.mul( 4.7 ) );
+			const magnitude = log2( rank.max( 1e-6 ) ).mul( Math.LOG10E / Math.LOG2E / 0.51 ).toVar();
+
+			const color = vec3( 0 ).toVar();
+
+			If( magnitude.lessThan( STAR_MAGNITUDE ), () => {
+
+				const offset = vec2( hash( key.add( 6 * N * N ) ), hash( key.add( 12 * N * N ) ) ).mul( 0.5 ).add( 0.25 );
+				const st = cell.add( offset ).div( N ).mul( 2 ).sub( 1 );
+				const star = normalize( select( onX, vec3( sign, st.x, st.y ), select( onY, vec3( st.x, sign, st.y ), vec3( st.x, st.y, sign ) ) ) );
+				const angle2 = dot( d.sub( star ), d.sub( star ) );
+
+				// irradiance relative to the sun's, of a point: a gaussian within the pixel
+				const irradiance = pow( 10, magnitude.add( - SUN_MAGNITUDE ).mul( - 0.4 ) );
+				const width = pixel.mul( 0.45 );
+				const sigma2 = width.mul( width ).max( 1e-10 ).toVar();
+				const spread = exp( angle2.div( sigma2.mul( - 2 ) ) ).div( sigma2.mul( 2 * PI ) );
+
+				// the colour of a blackbody from about 30000 K to 3500 K ( B-V from -0.3 to 1.6 )
+				const bv = hash( key.add( 18 * N * N ) ).mul( 1.9 ).sub( 0.3 );
+				const tint = mix( mix( vec3( 0.62, 0.75, 1 ), vec3( 1, 0.98, 0.95 ), smoothstep( - 0.3, 0.4, bv ) ), vec3( 1, 0.7, 0.42 ), smoothstep( 0.4, 1.6, bv ) ).toVar();
+
+				// the scintillation, log-normal ( Young 1967 ): σ = 0.09 D^( -2/3 ) X^1.75 / √( 2 t ) for an
+				// aperture of D cm over t seconds, about 0.26 X^1.75 for the eye ( 0.7 cm, 0.1 s ), X the air
+				// mass ( Rozenberg 1966 ); it saturates near the horizon, where the colours also twinkle
+				// apart, each refracted along a slightly other path through the air
+				const cosZ = direction.y.max( 0 );
+				const airMass = float( 1 ).div( cosZ.add( exp( cosZ.mul( - 11 ) ).mul( 0.025 ) ) ).toVar();
+				const sigma = pow( airMass, 1.75 ).mul( 0.26 ).min( 1 ).mul( this.twinkle ).toVar();
+				const seed = hash( key.add( 24 * N * N ) ).mul( 100 ).toVar();
+				const apart = smoothstep( 2, 6, airMass ).mul( 2 );
+				const t = time.mul( 1.5 );
+				const flicker = vec3(
+					mx_noise_float( vec2( t, seed ) ),
+					mx_noise_float( vec2( t, seed.add( apart ) ) ),
+					mx_noise_float( vec2( t, seed.add( apart.mul( 2 ) ) ) )
+				).mul( 2.5 ); // about unit variance
+				const scintillation = exp( flicker.mul( sigma ).sub( sigma.mul( sigma ).mul( 0.5 ) ) );
+
+				color.assign( tint.div( luminance( tint ) ).mul( irradiance.mul( spread ) ).mul( this.sunIlluminance ).mul( scintillation ) );
+
+			} );
+
+			return color;
+
+		} )();
+
+	}
+
+	/**
+	 * Returns the aerial perspective between the camera and the current fragment: the light
+	 * the air scatters toward the camera ( rgb ) and the part of the fragment it hides ( a ).
+	 *
+	 * @return {Node<vec4>}
+	 */
+	aerialPerspective() {
 
 		const SIZE = AERIAL_PERSPECTIVE_SIZE;
 
@@ -733,9 +1124,19 @@ class Atmosphere {
 			const weight = clamp( slice.mul( 2 ), 0, 1 ); // fades to nothing at the camera
 			const w = sqrt( max( slice, 0.5 ).div( SIZE ) );
 
-			const ap = this._aerialPerspective.sample( vec3( uv, w ) ).level( 0 ).mul( weight ).toVar();
+			return this._aerialPerspective.sample( vec3( uv, w ) ).level( 0 ).mul( weight );
 
-			return vec4( output.rgb.mul( ap.a.oneMinus() ).add( ap.rgb.mul( this.sunIlluminance ) ), output.a );
+		} )();
+
+	}
+
+	_createAerialPerspectiveNode() {
+
+		return Fn( () => {
+
+			const ap = this.aerialPerspective().toVar();
+
+			return vec4( output.rgb.mul( ap.a.oneMinus() ).add( ap.rgb ), output.a );
 
 		} )();
 
@@ -779,7 +1180,10 @@ class Atmosphere {
 		this._inverseProjection.value.copy( camera.projectionMatrixInverse );
 		this._cameraWorld.value.copy( camera.matrixWorld );
 
+		this._updateMoon();
+
 		renderer.compute( this._skyViewCompute );
+		if ( this._moonOn.value > 0 ) renderer.compute( this._moonSkyViewCompute );
 		renderer.compute( this._aerialPerspectiveCompute );
 
 	}
@@ -808,18 +1212,58 @@ class Atmosphere {
 	}
 
 	/**
-	 * Computes on the CPU the transmittance of the atmosphere toward the sun, as seen
-	 * from an altitude: the colour of the sunlight, fading as the disc sets.
+	 * Returns the illuminance of the moon at the top of the atmosphere: the sunlight it
+	 * reflects, after its phase ( the magnitude law of Allen 1973, which includes the
+	 * surge of brightness at full moon ) and its reddish albedo.
+	 *
+	 * @param {Color} target - The result.
+	 * @return {Color} The illuminance, in the unit of `sunIlluminance`.
+	 */
+	getMoonIlluminance( target ) {
+
+		const alpha = MathUtils.radToDeg( Math.PI - this.sunDirection.value.angleTo( this.moonDirection.value ) ); // phase angle
+		const magnitude = - 12.73 + 0.026 * alpha + 4e-9 * alpha ** 4;
+
+		return target.copy( this.sunIlluminance.value ).multiply( MOON_COLOR ).multiplyScalar( 10 ** ( - 0.4 * ( magnitude - SUN_MAGNITUDE ) ) );
+
+	}
+
+	_updateMoon() {
+
+		const moon = this.moonDirection.value;
+		const illuminance = this.getMoonIlluminance( this._moonIlluminance.value );
+
+		// well below the horizon the moon no longer lights the air
+		this._moonOn.value = moon.y > - 0.25 && illuminance.r > 0 ? 1 : 0;
+
+		// the disc: its illuminance over its solid angle and the part of it that is lit,
+		// the integral of the Lommel-Seeliger law over the disc ( Jensen et al. 2001 )
+		const alpha = Math.PI - this.sunDirection.value.angleTo( moon );
+		const lit = alpha < 1e-3 ? 1 : 1 - Math.sin( alpha / 2 ) * Math.tan( alpha / 2 ) * Math.log( 1 / Math.tan( alpha / 4 ) );
+		const solidAngle = Math.PI * Math.sin( this.moonAngularRadius.value ) ** 2;
+
+		this._moonRadiance.value.copy( illuminance ).multiplyScalar( 1 / ( solidAngle * Math.max( lit, 1e-3 ) ) );
+
+		// the earth, full as seen from a new moon, lights its dark side faintly blue
+		const full = 10 ** ( - 0.4 * ( - 12.73 - SUN_MAGNITUDE ) ) / solidAngle;
+		this._earthshine.value.copy( this.sunIlluminance.value ).multiply( _earthColor ).multiplyScalar( full * EARTHSHINE * ( 1 - Math.cos( alpha ) ) / 2 );
+
+	}
+
+	/**
+	 * Computes on the CPU the transmittance of the atmosphere toward the sun or the moon,
+	 * as seen from an altitude: the colour of their light, fading as the disc sets.
 	 *
 	 * @param {number} altitude - Altitude of the observer above the scene origin, in scene units.
+	 * @param {Vector3} direction - Unit vector toward the sun or the moon.
 	 * @param {Color} target - The result.
 	 * @return {Color} The transmittance.
 	 */
-	getSunTransmittance( altitude, target ) {
+	getTransmittance( altitude, direction, target ) {
 
 		const Rb = this.bottomRadius, Rt = this.topRadius;
 		const r = Rb + Math.max( this.groundAltitude + altitude * this.kilometersPerUnit, 0.001 );
-		const muS = this.sunDirection.value.y;
+		const muS = direction.y;
 
 		// the part of the disc above the horizon
 		const horizon = - Math.sqrt( Math.max( 0, 1 - ( Rb / r ) ** 2 ) );
@@ -856,6 +1300,30 @@ class Atmosphere {
 	}
 
 	/**
+	 * Computes on the CPU the light that comes straight from the brighter of the sun and
+	 * the moon at an altitude, through the atmosphere: the key light of the scene. It is
+	 * the moon once the sun has set for that altitude, and the light is continuous as it
+	 * swaps, since both are then as faint.
+	 *
+	 * @param {number} altitude - Altitude of the observer above the scene origin, in scene units.
+	 * @param {Vector3} direction - The result: unit vector toward the light.
+	 * @param {Color} color - The result: its illuminance.
+	 * @return {boolean} Whether the light is the moon.
+	 */
+	getDirectLight( altitude, direction, color ) {
+
+		const sun = this.getTransmittance( altitude, this.sunDirection.value, _sun ).multiply( this.sunIlluminance.value );
+		const moon = this.getTransmittance( altitude, this.moonDirection.value, _moon ).multiply( this.getMoonIlluminance( _moonIlluminance ) );
+		const isMoon = moon.r + moon.g + moon.b > sun.r + sun.g + sun.b;
+
+		direction.copy( isMoon ? this.moonDirection.value : this.sunDirection.value );
+		color.copy( isMoon ? moon : sun );
+
+		return isMoon;
+
+	}
+
+	/**
 	 * Frees the GPU resources.
 	 */
 	dispose() {
@@ -868,6 +1336,7 @@ class Atmosphere {
 		this._transmittanceCompute.dispose();
 		this._multiScatteringCompute.dispose();
 		this._skyViewCompute.dispose();
+		this._moonSkyViewCompute.dispose();
 		this._aerialPerspectiveCompute.dispose();
 
 		if ( this._environmentScene !== null ) {
@@ -881,6 +1350,11 @@ class Atmosphere {
 	}
 
 }
+
+const _sun = /*@__PURE__*/ new Color();
+const _moon = /*@__PURE__*/ new Color();
+const _moonIlluminance = /*@__PURE__*/ new Color();
+const _earthColor = /*@__PURE__*/ new Color( 0.82, 0.95, 1.25 );
 
 function createTexture( width, height, name ) {
 

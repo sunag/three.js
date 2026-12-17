@@ -1,0 +1,35 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{margin:0;overflow:hidden}</style></head><body>
+<script type="importmap">{"imports":{"three":"../../build/three.webgpu.js","three/webgpu":"../../build/three.webgpu.js","three/tsl":"../../build/three.tsl.js","three/addons/":"../jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three/webgpu';
+import { Atmosphere } from 'three/addons/objects/Atmosphere.js';
+import { OceanMesh } from 'three/addons/objects/OceanMesh.js';
+const q = new URLSearchParams( location.search );
+const elev = parseFloat( q.get( 'elev' ) ?? 20 ), az = parseFloat( q.get( 'az' ) ?? 0 ), pitch = parseFloat( q.get( 'pitch' ) ?? - 10 ), h = parseFloat( q.get( 'h' ) ?? 8 ), wind = parseFloat( q.get( 'wind' ) ?? 8 );
+const renderer = new THREE.WebGPURenderer( { antialias: true } );
+renderer.setSize( innerWidth, innerHeight );
+renderer.toneMapping = THREE.AgXToneMapping;
+renderer.toneMappingExposure = parseFloat( q.get( 'exp' ) ?? 10 );
+document.body.appendChild( renderer.domElement );
+await renderer.init();
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera( 60, innerWidth / innerHeight, 0.1, 100000 );
+camera.position.set( 0, h, 0 );
+camera.rotation.order = 'YXZ'; camera.rotation.y = THREE.MathUtils.degToRad( az ); camera.rotation.x = THREE.MathUtils.degToRad( pitch );
+const atm = new Atmosphere();
+const sun = new THREE.Vector3().setFromSphericalCoords( 1, THREE.MathUtils.degToRad( 90 - elev ), Math.PI );
+atm.sunDirection.value.copy( sun );
+scene.backgroundNode = atm.skyNode;
+scene.fogNode = atm.aerialPerspectiveNode;
+const ocean = new OceanMesh( { windSpeed: wind, windDirection: - Math.PI / 2 + 0.3, skyColor: ( d ) => atm.skyColor( d ) } );
+ocean.sunDirection.value.copy( sun );
+atm.getSunTransmittance( 0, ocean.sunColor.value );
+scene.add( ocean );
+const box = new THREE.Mesh( new THREE.BoxGeometry( 4, 4, 4 ), new THREE.MeshStandardNodeMaterial( { color: 0xaa6633 } ) ); box.position.set( 0, 0, - 30 ); scene.add( box );
+const light = new THREE.DirectionalLight( 0xffffff, 1 ); light.position.copy( sun ); light.color.copy( ocean.sunColor.value ); scene.add( light );
+atm.update( renderer, camera );
+const pm = new THREE.PMREMGenerator( renderer );
+scene.environment = pm.fromScene( atm.getEnvironmentScene() ).texture;
+let last = performance.now(); let frames = 0; let tAcc = 0;
+renderer.setAnimationLoop( () => { const now = performance.now(); const dt = Math.min( ( now - last ) / 1000, 0.1 ); last = now; frames ++; ocean.update( renderer, dt ); atm.update( renderer, camera ); renderer.render( scene, camera ); if ( frames === 120 ) console.log( 'fps', ( 120 / ( ( now - window.t0 ) / 1000 ) ).toFixed( 1 ) ); if ( frames === 1 ) window.t0 = now; } );
+</script></body></html>
