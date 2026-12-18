@@ -29,9 +29,9 @@
 		<script type="importmap">
 			{
 				"imports": {
-					"three": "../build/three.webgpu.js",
-					"three/webgpu": "../build/three.webgpu.js",
-					"three/tsl": "../build/three.tsl.js",
+					"three": "../src/three.webgpu.js",
+					"three/webgpu": "../src/three.webgpu.js",
+					"three/tsl": "../src/three.tsl.js",
 					"three/addons/": "./jsm/"
 				}
 			}
@@ -2665,6 +2665,7 @@
 
 				const material = new THREE.VolumeNodeMaterial();
 				material.steps = 32;
+				material.stepSize = 1; // short rays take fewer steps
 				material.transparent = true;
 				material.blending = THREE.AdditiveBlending;
 				material.depthNode = sceneDepth.sample( screenUV ); // the rays end at the first surface
@@ -2761,6 +2762,21 @@
 
 				// The mirror itself needs none of them.
 				reflection.reflector.getVirtualCamera( camera ).layers.set( 0 );
+
+				// It sees the solid crowns of the bake instead of the leaves, which
+				// cost it more than the rest of the hall in a rippled, blurred image.
+				const mirror = reflection.reflector;
+				const updateMirror = mirror.updateBefore.bind( mirror );
+
+				mirror.updateBefore = ( frame ) => {
+
+					showBakeProxies( true );
+					const result = updateMirror( frame );
+					showBakeProxies( false );
+
+					return result;
+
+				};
 
 			}
 
@@ -2929,16 +2945,25 @@
 
 			}
 
-			// The probes see solid crowns instead of leaves.
+			// The probes, and the mirror, see solid crowns instead of leaves.
+
+			let bakeProxies = null;
 
 			function showBakeProxies( baking ) {
 
-				scene.traverse( ( object ) => {
+				if ( bakeProxies === null ) {
 
-					if ( viewOnly.has( object.material ) ) object.visible = ! baking;
-					if ( bakeOnly.has( object.material ) ) object.visible = baking;
+					bakeProxies = [];
 
-				} );
+					scene.traverse( ( object ) => {
+
+						if ( viewOnly.has( object.material ) || bakeOnly.has( object.material ) ) bakeProxies.push( object );
+
+					} );
+
+				}
+
+				for ( const object of bakeProxies ) object.visible = viewOnly.has( object.material ) !== baking;
 
 			}
 
@@ -3159,7 +3184,7 @@
 				hazePass = pass( scene, camera, { depthBuffer: false } );
 				hazePass.name = 'Haze';
 				hazePass.setLayers( hazeLayers );
-				hazePass.setResolutionScale( 0.75 );
+				hazePass.setResolutionScale( 0.5 );
 
 				// Only the volume belongs in it, not the sky behind it.
 				const renderHaze = hazePass.updateBefore.bind( hazePass );

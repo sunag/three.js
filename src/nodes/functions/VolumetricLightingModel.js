@@ -1,6 +1,6 @@
 import LightingModel from '../core/LightingModel.js';
 import { diffuseColor, property } from '../core/PropertyNode.js';
-import { float, Fn, If, max, min, mix, uniform, vec3, vec4 } from '../tsl/TSLBase.js';
+import { float, Fn, If, int, max, min, mix, uniform, vec3, vec4 } from '../tsl/TSLBase.js';
 import { positionLocal, positionView, positionViewDirection, positionWorld } from '../accessors/Position.js';
 import { cameraFar, cameraNear, cameraPosition, cameraViewMatrix } from '../accessors/Camera.js';
 import { Break, Loop } from '../utils/LoopNode.js';
@@ -17,6 +17,9 @@ const outgoingRayLight = property( 'vec3' );
 
 const boundingBoxMin = /*@__PURE__*/ uniform( new Vector3() ).onObjectUpdate( ( { object }, self ) => self.value.copy( getBoundingBox( object ).min ) );
 const boundingBoxMax = /*@__PURE__*/ uniform( new Vector3() ).onObjectUpdate( ( { object }, self ) => self.value.copy( getBoundingBox( object ).max ) );
+
+const materialSteps = /*@__PURE__*/ uniform( 'int' ).onObjectUpdate( ( { material } ) => material.steps );
+const materialStepSize = /*@__PURE__*/ uniform( 'float' ).onObjectUpdate( ( { material } ) => material.stepSize );
 
 // Henyey-Greenstein phase function, normalized so that isotropic scattering ( g = 0 ) returns 1
 
@@ -39,6 +42,10 @@ const volumetricShadowFilter = /*@__PURE__*/ Fn( ( { depthTexture, shadowCoord, 
 	return filterFn( { depthTexture, shadowCoord, depthLayer } );
 
 } );
+
+// only point, spot and rect area lights are scattered, the others would be evaluated in every step for nothing
+
+const isScatteredLight = ( lightNode ) => lightNode.isAnalyticLightNode === true && ( lightNode.light.distance !== undefined || lightNode.light.isRectAreaLight === true );
 
 function getBoundingBox( object ) {
 
@@ -121,9 +128,19 @@ class VolumetricLightingModel extends LightingModel {
 		//
 
 		const viewVector = endPos.sub( startPos );
+		const rayLength = viewVector.length().toVar();
 
-		const steps = uniform( 'int' ).onRenderUpdate( ( { material } ) => material.steps );
-		const stepSize = viewVector.length().div( steps ).toVar();
+		let steps = materialSteps;
+
+		if ( material.stepSize !== null ) {
+
+			// short rays need fewer steps for the same distance between samples
+
+			steps = int( rayLength.div( materialStepSize ).ceil().clamp( 1, float( materialSteps ) ) ).toVar();
+
+		}
+
+		const stepSize = rayLength.div( steps ).toVar();
 
 		const rayDir = viewVector.normalize().toVar(); // TODO: toVar() should be automatic here ( in loop )
 
@@ -143,6 +160,8 @@ class VolumetricLightingModel extends LightingModel {
 
 		}
 
+		const lightNodes = builder.lightsNode.getLightNodes( builder ).filter( isScatteredLight );
+
 		Loop( steps, () => {
 
 			const positionRay = startPos.add( rayDir.mul( distTravelled ) );
@@ -155,7 +174,7 @@ class VolumetricLightingModel extends LightingModel {
 
 			incomingLight.assign( 0 );
 
-			super.start( builder );
+			builder.lightsNode.setupLights( builder, lightNodes );
 
 			// the density absorbs light whether the volume is lit or not
 
@@ -207,10 +226,6 @@ class VolumetricLightingModel extends LightingModel {
 	}
 
 	direct( { lightNode, lightColor, lightDirection } ) {
-
-		// Ignore non-analytical lights and lights with infinite distance
-
-		if ( lightNode.isAnalyticLightNode !== true || lightNode.light.distance === undefined ) return;
 
 		// TODO: We need a viewportOpaque*() ( output, depth ) to fit with modern rendering approaches
 

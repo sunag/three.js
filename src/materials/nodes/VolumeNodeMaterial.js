@@ -51,6 +51,19 @@ class VolumeNodeMaterial extends NodeMaterial {
 		this.steps = 25;
 
 		/**
+		 * The largest distance between two steps, in world units. When set, a ray
+		 * takes only the steps it needs for its length, up to {@link VolumeNodeMaterial#steps},
+		 * so that short rays are cheaper. Since the number of steps then varies from
+		 * pixel to pixel, textures sampled in the volume should use an explicit level.
+		 *
+		 * Changing between `null` and a number requires a new build of the material.
+		 *
+		 * @type {?number}
+		 * @default null
+		 */
+		this.stepSize = null;
+
+		/**
 		 * Offsets the distance a ray has been traveled through a volume, as a
 		 * fraction of one raymarching step. Can be used to implement dithering
 		 * (e.g. per-pixel noise in the range `[0,1)`) to reduce banding.
