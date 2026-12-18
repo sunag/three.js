@@ -56,6 +56,7 @@
 			import WebGPU from 'three/addons/capabilities/WebGPU.js';
 			import { traa } from 'three/addons/tsl/display/TRAANode.js';
 			import { bloom } from 'three/addons/tsl/display/BloomNode.js';
+			import { froxelVolume } from 'three/addons/tsl/display/FroxelVolumeNode.js';
 			import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
 			import { LightProbeGrid } from 'three/addons/lighting/LightProbeGrid.js';
 			import { Inspector } from 'three/addons/inspector/Inspector.js';
@@ -88,6 +89,9 @@
 				lightShafts: true,
 				reflections: true,
 				traa: true,
+				froxels: false,
+				froxelSlices: 64,
+				froxelSize: 8,
 				sunElevation: 18.5,
 				sunAzimuth: - 35,
 				exposure: 1.15,
@@ -103,7 +107,7 @@
 			let hallProbes = null, yardProbes = null, poolProbes = null;
 			let pendingBake = null;
 			let temporalOffset, temporalRotation;
-			let outputTRAA, outputRaw;
+			let updateOutput, rebuildFroxels;
 
 			const sunDirection = uniform( new THREE.Vector3() );
 			const sunIrradiance = uniform( new THREE.Color() ); // sun colour x intensity
@@ -3237,13 +3241,51 @@
 
 				} )();
 
-				const sceneColor = rtt( vec4( scenePass.getTextureNode().rgb.add( upsampledHaze ), 1 ) );
+				// The same haze in a grid of froxels, the cells of the view frustum: the
+				// light and the medium once per cell, integrated front to back. Cheaper
+				// with a coarse grid, but the shafts are softer.
 
-				const traaPass = traa( sceneColor, sceneDepth, scenePass.getTextureNode( 'velocity' ), camera );
+				const hazeMaterial = hazeMesh.material;
+				const inHall = ( p ) => step( abs( p.x ), HALL.x ).mul( step( abs( p.z ), HALL.z ) ).mul( step( WATER_Y, p.y ) ).mul( step( p.y, HALL.height ) );
 
-				const finish = ( input ) => {
+				let volume = null;
+
+				// Outputs by volume and TRAA, built when first shown.
+				const outputs = new Map();
+
+				const disposeOutputs = ( volumeName ) => {
+
+					for ( const [ key, output ] of outputs ) {
+
+						if ( key.startsWith( volumeName ) === false ) continue;
+
+						for ( const node of output.nodes ) node.dispose();
+						outputs.delete( key );
+
+					}
+
+				};
+
+				rebuildFroxels = () => {
+
+					if ( volume !== null ) {
+
+						disposeOutputs( 'froxels' );
+						volume.dispose();
+
+					}
+
+					volume = froxelVolume( scene, camera, sceneDepth, { depthSlices: params.froxelSlices, froxelSize: params.froxelSize } );
+					volume.far.value = 48;
+					volume.scatteringNode = Fn( ( { positionRay: p } ) => hazeMaterial.scatteringNode( { positionRay: p } ).mul( inHall( p ) ) );
+					volume.scatteringEmissiveNode = hazeMaterial.scatteringEmissiveNode;
+
+				};
+
+				const finish = ( input, nodes ) => {
 
 					const bloomPass = bloom( input, bloomStrength, 0.55, 0.9 );
+					nodes.push( bloomPass );
 
 					let hdr = input.rgb.add( bloomPass.rgb );
 
@@ -3270,10 +3312,42 @@
 
 				};
 
-				outputTRAA = finish( traaPass );
-				outputRaw = finish( sceneColor );
+				const createOutput = ( froxels, temporal ) => {
 
-				renderPipeline.outputNode = outputTRAA;
+					const color = scenePass.getTextureNode().rgb;
+					const lit = froxels ? color.mul( volume.a ).add( volume.rgb ) : color.add( upsampledHaze );
+
+					const sceneColor = rtt( vec4( lit, 1 ) );
+					const nodes = [ sceneColor ];
+
+					let input = sceneColor;
+
+					if ( temporal ) {
+
+						input = traa( sceneColor, sceneDepth, scenePass.getTextureNode( 'velocity' ), camera );
+						nodes.push( input );
+
+					}
+
+					return { node: finish( input, nodes ), nodes };
+
+				};
+
+				updateOutput = () => {
+
+					// Without shafts the haze pass is empty and costs nothing.
+					const froxels = params.froxels && params.lightShafts;
+					const key = ( froxels ? 'froxels' : 'haze' ) + ( params.traa ? '-traa' : '' );
+
+					if ( outputs.has( key ) === false ) outputs.set( key, createOutput( froxels, params.traa ) );
+
+					renderPipeline.outputNode = outputs.get( key ).node;
+					renderPipeline.needsUpdate = true;
+
+				};
+
+				rebuildFroxels();
+				updateOutput();
 
 				// Controls
 
@@ -3313,7 +3387,12 @@
 					hallProbes.visible = yardProbes.visible = poolProbes.visible = v;
 
 				} );
-				light.add( params, 'lightShafts' ).name( 'light shafts' ).onChange( ( v ) => hazeMesh.visible = v );
+				light.add( params, 'lightShafts' ).name( 'light shafts' ).onChange( ( v ) => {
+
+					hazeMesh.visible = v;
+					updateOutput();
+
+				} );
 				light.add( params, 'reflections' ).name( 'reflections' ).onChange( ( v ) => reflectionStrength.value = v ? 1 : 0 );
 				light.add( wetness, 'value', 0, 1, 0.01 ).name( 'floor wetness' );
 				light.add( params, 'sunElevation', 4, 45, 0.5 ).name( 'sun elevation' ).onChange( () => {
@@ -3343,12 +3422,22 @@
 				cam.add( bloomStrength, 'value', 0, 1, 0.01 ).name( 'bloom' );
 				cam.add( grainAmount, 'value', 0, 0.12, 0.001 ).name( 'grain' );
 				cam.add( vignetteAmount, 'value', 0, 1.5, 0.01 ).name( 'vignette' );
-				cam.add( params, 'traa' ).name( 'TRAA' ).onChange( ( v ) => {
+				cam.add( params, 'traa' ).name( 'TRAA' ).onChange( updateOutput );
 
-					renderPipeline.outputNode = v ? outputTRAA : outputRaw;
-					renderPipeline.needsUpdate = true;
+				const volume = gui.addFolder( 'Light Shafts' );
+				volume.add( hazeMesh.material, 'steps', 4, 64, 1 ).name( 'steps' );
+				volume.add( hazeMesh.material, 'stepSize', 0.25, 4, 0.05 ).name( 'step size' );
+				volume.add( params, 'froxels' ).name( 'froxels' ).onChange( updateOutput );
 
-				} );
+				const rebuild = () => {
+
+					rebuildFroxels();
+					updateOutput();
+
+				};
+
+				volume.add( params, 'froxelSlices', 16, 128, 16 ).name( 'froxel slices' ).onChange( rebuild ).debounce( 300 );
+				volume.add( params, 'froxelSize', 4, 16, 1 ).name( 'froxel size' ).onChange( rebuild ).debounce( 300 );
 
 			}
 
