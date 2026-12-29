@@ -233,6 +233,11 @@ class GaussianBlurNode extends Node {
 	 */
 	setup( builder ) {
 
+		const properties = builder.getNodeProperties( this );
+		properties.hTextureNode = this.textureNode;
+
+		if ( builder.needsSharedSetup( this ) === false ) return this._textureNode;
+
 		const uvNode = uv();
 		const directionNode = vec2( this.directionNode || 1 );
 
@@ -298,8 +303,6 @@ class GaussianBlurNode extends Node {
 
 		//
 
-		const properties = builder.getNodeProperties( this );
-		properties.hTextureNode = hTextureNode;
 		properties.vTextureNode = vTextureNode;
 
 		//

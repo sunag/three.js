@@ -435,6 +435,8 @@ class RecurrentDenoiseNode extends Node {
 
 	setup( builder ) {
 
+		if ( builder.needsSharedSetup( this ) === false ) return this._textureNode;
+
 		const sampleAnalyticNoise = bindAnalyticNoise( this._resolution, NOISE_ROTATION_SEED );
 
 		const noiseRotationMatrix = Fn( ( [ r ] ) => {

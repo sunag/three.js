@@ -161,7 +161,7 @@ class RTTNode extends TextureNode {
 
 	setup( builder ) {
 
-		if ( this._quadMesh !== null ) {
+		if ( this._quadMesh !== null && builder.needsSharedSetup( this ) ) {
 
 			this._quadMesh.material.contextNode = context( builder.getSharedContext() );
 			this._quadMesh.material.fragmentNode = this.node;

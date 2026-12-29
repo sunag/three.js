@@ -336,6 +336,8 @@ class SSAONode extends Node {
 	 */
 	setup( builder ) {
 
+		if ( builder.needsSharedSetup( this ) === false ) return this._textureNode;
+
 		const uvNode = uv();
 
 		const sampleDepth = ( uv ) => projectionDepth( this.depthNode.sample( uv ).r, this._cameraNear, this._cameraFar );

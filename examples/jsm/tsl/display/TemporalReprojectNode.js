@@ -679,6 +679,8 @@ class TemporalReprojectNode extends Node {
 
 		this.depthNode.build( builder );
 
+		if ( builder.needsSharedSetup( this ) === false ) return this._textureNode;
+
 		const sharedContext = context( builder.getSharedContext() );
 
 		if ( builder.renderPipeline && ! builder.context.renderPipelineState.viewOffsetOwner ) {

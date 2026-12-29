@@ -432,6 +432,8 @@ class TAAUNode extends Node {
 		this.velocityNode.build( builder );
 		this.beautyNode.build( builder );
 
+		if ( builder.needsSharedSetup( this ) === false ) return this._textureNode;
+
 		if ( builder.renderPipeline && ! builder.context.renderPipelineState.viewOffsetOwner ) {
 
 			builder.context.renderPipelineState.viewOffsetOwner = this;

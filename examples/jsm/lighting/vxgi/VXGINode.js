@@ -414,6 +414,8 @@ class VXGINode extends Node {
 	 */
 	setup( builder ) {
 
+		if ( builder.needsSharedSetup( this ) === false ) return this._aoNode;
+
 		this._sharedContext = builder.getSharedContext();
 		this._setupMaterial();
 

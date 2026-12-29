@@ -231,6 +231,11 @@ class BilateralBlurNode extends Node {
 
 		const textureNode = this.textureNode;
 
+		const properties = builder.getNodeProperties( this );
+		properties.textureNode = textureNode;
+
+		if ( builder.needsSharedSetup( this ) === false ) return this._textureNode;
+
 		//
 
 		const uvNode = uv();
@@ -306,11 +311,6 @@ class BilateralBlurNode extends Node {
 		material.fragmentNode = blur();
 		material.name = 'Bilateral_blur';
 		material.needsUpdate = true;
-
-		//
-
-		const properties = builder.getNodeProperties( this );
-		properties.textureNode = textureNode;
 
 		//
 

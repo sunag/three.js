@@ -50,6 +50,9 @@ const _builderFunctionNodes = new WeakSet();
 
 const _layoutDefaultsCache = new WeakMap();
 
+// The render pipeline state and the node version of the last shared setup of each node.
+const _sharedSetups = new WeakMap();
+
 // The texture nodes of the texture inputs of a function layout. Their textures only define the code
 // of the function, each call passes its own texture.
 const _layoutTextureNodes = {
@@ -1033,6 +1036,38 @@ class NodeBuilder {
 	get renderPipeline() {
 
 		return this.context.renderPipeline;
+
+	}
+
+	/**
+	 * Whether the given node must set up the resources it shares with all materials that use it,
+	 * like the internal materials of an effect. A render pipeline sets them up once per update, so
+	 * the materials that sample the effect don't rebuild it. Nodes that are not part of a render
+	 * pipeline are set up by each material.
+	 *
+	 * Call it once per `setup()`, since it assumes that the node is set up when it returns `true`.
+	 * Everything that belongs to the current builder, like the node properties and the dependencies,
+	 * must be defined regardless of the result.
+	 *
+	 * @param {Node} node - The node to set up.
+	 * @return {boolean} Whether the shared resources must be set up.
+	 */
+	needsSharedSetup( node ) {
+
+		const state = this.context.renderPipelineState || null;
+		const sharedSetup = _sharedSetups.get( node );
+
+		if ( sharedSetup !== undefined && sharedSetup.version === node.version ) {
+
+			// scene materials have no pipeline state, they rely on the setup of the pipeline
+
+			if ( sharedSetup.state !== null && ( state === null || state === sharedSetup.state ) ) return false;
+
+		}
+
+		_sharedSetups.set( node, { state, version: node.version } );
+
+		return true;
 
 	}
 
